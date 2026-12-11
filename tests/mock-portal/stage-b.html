@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Mock State Portal — Stage B (TR-13B Post-Inspection)</title>
+  <style>
+    body { font-family: "Segoe UI", system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; background: #f1f5f9; color: #0f172a; }
+    .step { display: none; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px; }
+    .step.active { display: block; }
+    label { display: block; margin-top: 10px; font-weight: 600; font-size: 13px; }
+    input[type="text"], input[type="number"], select, textarea { width: 100%; padding: 7px; margin-top: 4px; border: 1px solid #94a3b8; border-radius: 5px; box-sizing: border-box; }
+    .radio-row { display: flex; gap: 16px; margin-top: 6px; }
+    .radio-row label { display: inline-flex; align-items: center; gap: 6px; margin-top: 0; font-weight: 500; }
+    .parts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; padding: 10px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }
+    .nav { margin-top: 20px; display: flex; justify-content: space-between; }
+    button { padding: 8px 16px; border-radius: 6px; border: 1px solid #94a3b8; background: #fff; cursor: pointer; font-weight: 600; }
+    button.primary { background: #6d28d9; color: #fff; border-color: #6d28d9; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div style="margin-bottom: 12px;"><a href="./index.html">&larr; Back to Mock Portal Home</a></div>
+
+  <form id="stageBForm" onsubmit="return false;">
+    <!-- Stage B Page 1 -->
+    <section class="step active" data-step="1">
+      <h2>Stage B — Page 1: TR-13B Control Number</h2>
+      <label for="b1_control">Control Number (Red Top-Right #)</label>
+      <input id="b1_control" name="control_number" type="text" />
+      <div class="nav"><span>Step 1 of 7</span><button type="button" class="primary" onclick="goStep(2)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 2 -->
+    <section class="step" data-step="2">
+      <h2>Stage B — Page 2: Inspection Dates, Durations &amp; Fee</h2>
+      <label for="b2_rec_dur">Inspection Duration in Minutes (Records)</label>
+      <input id="b2_rec_dur" name="records_inspection_duration_min" type="number" />
+
+      <label for="b2_rec_date">Record Inspection Date (DD-MM-YYYY)</label>
+      <input id="b2_rec_date" name="records_inspection_date" type="text" placeholder="DD-MM-YYYY" />
+
+      <label for="b2_dealer">Dealer Number (If Available)</label>
+      <input id="b2_dealer" name="dealer_number" type="text" />
+
+      <label for="b2_phys_dur">Physical Inspection Duration in Minutes</label>
+      <input id="b2_phys_dur" name="physical_inspection_duration_min" type="number" />
+
+      <label for="b2_phys_date">Physical Inspection Date (DD-MM-YYYY)</label>
+      <input id="b2_phys_date" name="physical_inspection_date" type="text" placeholder="DD-MM-YYYY" />
+
+      <label for="b2_fee">Inspection Fee</label>
+      <input id="b2_fee" name="inspection_fee" type="text" />
+
+      <label for="b2_lein_date">LEIN/NCIC Check Date (DD-MM-YYYY)</label>
+      <input id="b2_lein_date" name="lein_ncic_check_date" type="text" placeholder="DD-MM-YYYY" />
+      <div class="nav"><button type="button" onclick="goStep(1)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(3)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 3 -->
+    <section class="step" data-step="3">
+      <h2>Stage B — Page 3: Inspection Location Address</h2>
+      <label for="b3_street">Street Address</label>
+      <input id="b3_street" name="street" type="text" />
+      <label for="b3_unit_type">Unit Type (Optional)</label>
+      <input id="b3_unit_type" name="unit_type" type="text" />
+      <label for="b3_unit_num">Unit Number (Optional)</label>
+      <input id="b3_unit_num" name="unit_number" type="text" />
+      <label for="b3_addr2">Address Line 2 (Optional)</label>
+      <input id="b3_addr2" name="address_line_2" type="text" />
+      <label for="b3_city">City</label>
+      <input id="b3_city" name="city" type="text" />
+      <label for="b3_state">State</label>
+      <select id="b3_state" name="state">
+        <option value="">-- Select --</option>
+        <option value="MI">Michigan</option>
+        <option value="OH">Ohio</option>
+        <option value="IN">Indiana</option>
+      </select>
+      <label for="b3_zip">Zip Code</label>
+      <input id="b3_zip" name="zip_code" type="text" />
+      <div class="nav"><button type="button" onclick="goStep(2)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(4)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 4 -->
+    <section class="step" data-step="4">
+      <h2>Stage B — Page 4: Applicant Identity &amp; DLN</h2>
+      <label for="b4_first">Applicant First Name</label>
+      <input id="b4_first" name="applicant_first_name" type="text" />
+      <label for="b4_middle">Applicant Middle Name (Optional)</label>
+      <input id="b4_middle" name="applicant_middle_name" type="text" />
+      <label for="b4_last">Applicant Last Name</label>
+      <input id="b4_last" name="applicant_last_name" type="text" />
+
+      <label>Does the applicant have a Driver's License Number?</label>
+      <div class="radio-row">
+        <label><input type="radio" name="b4_has_dln" value="Yes" onchange="onB4Dln(true)" /> Yes</label>
+        <label><input type="radio" name="b4_has_dln" value="No" onchange="onB4Dln(false)" /> No</label>
+      </div>
+      <div id="b4_dln_container"></div>
+      <div class="nav"><button type="button" onclick="goStep(3)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(5)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 5 -->
+    <section class="step" data-step="5">
+      <h2>Stage B — Page 5: Vehicle Identification Numbers</h2>
+      <label>Does the vehicle have a Public VIN plate?</label>
+      <div class="radio-row">
+        <label><input type="radio" name="has_public_vin_plate" value="Yes" onchange="onPublicVinPlate(true)" /> Yes</label>
+        <label><input type="radio" name="has_public_vin_plate" value="No" onchange="onPublicVinPlate(false)" /> No</label>
+      </div>
+      <div id="b5_missing_reason_container"></div>
+
+      <label for="b5_pub_vin">Public VIN</label>
+      <input id="b5_pub_vin" name="public_vin" type="text" />
+      <label for="b5_engine">Engine Number</label>
+      <input id="b5_engine" name="engine_number" type="text" />
+      <label for="b5_unibody">Unibody / Secondary VIN (If Available)</label>
+      <input id="b5_unibody" name="unibody_secondary_vin" type="text" />
+      <label for="b5_frame">Frame / Secondary VIN</label>
+      <input id="b5_frame" name="frame_secondary_vin" type="text" />
+      <label for="b5_trans">Transmission Number</label>
+      <input id="b5_trans" name="transmission_number" type="text" />
+      <label for="b5_fed">VIN from Federal Certificate Label</label>
+      <input id="b5_fed" name="federal_cert_label_vin" type="text" />
+      <div class="nav"><button type="button" onclick="goStep(4)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(6)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 6 -->
+    <section class="step" data-step="6">
+      <h2>Stage B — Page 6: Federal Theft Law Parts Labeling &amp; Comments</h2>
+      <label>Is this vehicle required to have major component parts labeling pursuant to the Federal Motor Vehicle Theft Law?</label>
+      <div class="radio-row">
+        <label><input type="radio" name="requires_parts_labeling" value="Yes" onchange="onPartsLabeling(true)" /> Yes</label>
+        <label><input type="radio" name="requires_parts_labeling" value="No" onchange="onPartsLabeling(false)" /> No</label>
+      </div>
+      <div id="b6_parts_container"></div>
+
+      <label for="b6_comments">Free-Form Comments</label>
+      <textarea id="b6_comments" name="comments" rows="4"></textarea>
+      <div class="nav"><button type="button" onclick="goStep(5)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(7)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage B Page 7 -->
+    <section class="step" data-step="7">
+      <h2>Stage B — Page 7: Officer Certification</h2>
+      <label for="b7_badge">Officer's Badge Number</label>
+      <input id="b7_badge" name="officer_badge_number" type="text" />
+      <div class="nav">
+        <button type="button" onclick="goStep(6)">&larr; Previous</button>
+        <button type="submit" class="primary" onclick="finishStageB()">Submit Recertification</button>
+      </div>
+    </section>
+
+    <section class="step" data-step="8">
+      <h2>Stage B — Captured Payload Summary (Mock Submit)</h2>
+      <pre id="summaryJson"></pre>
+      <div class="nav"><button type="button" onclick="goStep(1)">Restart Stage B</button></div>
+    </section>
+  </form>
+
+  <script>
+    const THEFT_PARTS = [
+      ["part_left_front_fender", "Left Front Fender"],
+      ["part_right_front_fender", "Right Front Fender"],
+      ["part_left_front_door", "Left Front Door"],
+      ["part_right_front_door", "Right Front Door"],
+      ["part_left_rear_door", "Left Rear Door"],
+      ["part_right_rear_door", "Right Rear Door"],
+      ["part_trunk_floor_pan", "Trunk Floor Pan"],
+      ["part_left_rear_quarter", "Left Rear Quarter"],
+      ["part_right_rear_quarter", "Right Rear Quarter"],
+      ["part_front_bumper", "Front Bumper"],
+      ["part_rear_bumper", "Rear Bumper"],
+      ["part_hood", "Hood"],
+      ["part_deck_lid_tailgate", "Deck Lid / Tailgate"],
+      ["part_pickup_cargo_box", "Pickup Cargo Box"]
+    ];
+
+    function goStep(stepNum) {
+      document.querySelectorAll(".step").forEach((el) => {
+        el.classList.toggle("active", Number(el.dataset.step) === stepNum);
+      });
+      window.location.hash = "stage-b-page-" + stepNum;
+    }
+
+    function onB4Dln(isYes) {
+      const el = document.getElementById("b4_dln_container");
+      el.innerHTML = "";
+      if (!isYes) return;
+      setTimeout(() => {
+        el.innerHTML = `
+          <label for="b4_dln_state">State of Driver's License</label>
+          <select id="b4_dln_state" name="dln_state">
+            <option value="">-- Select --</option>
+            <option value="MI">Michigan</option>
+            <option value="OH">Ohio</option>
+            <option value="IN">Indiana</option>
+          </select>
+          <label for="b4_dln_num">Driver's License Number</label>
+          <input id="b4_dln_num" name="dln_number" type="text" />
+        `;
+      }, 150);
+    }
+
+    function onPublicVinPlate(hasPlate) {
+      const el = document.getElementById("b5_missing_reason_container");
+      el.innerHTML = "";
+      if (hasPlate) return;
+      setTimeout(() => {
+        el.innerHTML = `
+          <label for="b5_missing_reason">Reason Given for Missing VIN Plate</label>
+          <input id="b5_missing_reason" name="missing_vin_plate_reason" type="text" />
+        `;
+      }, 150);
+    }
+
+    function onPartsLabeling(isYes) {
+      const el = document.getElementById("b6_parts_container");
+      el.innerHTML = "";
+      if (!isYes) return;
+      // Confirmed by Jeff: clicking Yes dynamically opens all 14 component part boxes!
+      setTimeout(() => {
+        const itemsHtml = THEFT_PARTS.map(
+          ([key, label]) => `
+            <div>
+              <label for="b6_${key}">${label}</label>
+              <input id="b6_${key}" name="${key}" type="text" />
+            </div>`
+        ).join("");
+        el.innerHTML = `<div class="parts-grid">${itemsHtml}</div>`;
+      }, 150);
+    }
+
+    function finishStageB() {
+      const fd = new FormData(document.getElementById("stageBForm"));
+      const data = Object.fromEntries(fd.entries());
+      document.getElementById("summaryJson").textContent = JSON.stringify(data, null, 2);
+      goStep(8);
+    }
+  </script>
+</body>
+</html>

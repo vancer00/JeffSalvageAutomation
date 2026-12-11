@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Mock State Portal — Stage A (TR-13A Pre-Inspection)</title>
+  <style>
+    body { font-family: "Segoe UI", system-ui, sans-serif; max-width: 720px; margin: 24px auto; padding: 0 16px; background: #f1f5f9; color: #0f172a; }
+    .step { display: none; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px; }
+    .step.active { display: block; }
+    label { display: block; margin-top: 12px; font-weight: 600; font-size: 13px; }
+    input[type="text"], input[type="tel"], select { width: 100%; padding: 8px; margin-top: 4px; border: 1px solid #94a3b8; border-radius: 5px; box-sizing: border-box; }
+    .radio-row { display: flex; gap: 16px; margin-top: 6px; }
+    .radio-row label { display: inline-flex; align-items: center; gap: 6px; margin-top: 0; font-weight: 500; }
+    .nav { margin-top: 20px; display: flex; justify-content: space-between; }
+    button { padding: 8px 16px; border-radius: 6px; border: 1px solid #94a3b8; background: #fff; cursor: pointer; font-weight: 600; }
+    button.primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div style="margin-bottom: 12px;"><a href="./index.html">&larr; Back to Mock Portal Home</a></div>
+
+  <form id="stageAForm" onsubmit="return false;">
+    <!-- Stage A Page 1 -->
+    <section class="step active" data-step="1">
+      <h2>Stage A — Page 1: Owner &amp; Ownership Information</h2>
+      <label for="a1_owner_name">Owner Name</label>
+      <input id="a1_owner_name" name="owner_name" type="text" />
+
+      <label for="a1_owner_phone">Owner Phone Number</label>
+      <input id="a1_owner_phone" name="owner_phone" type="tel" />
+
+      <label>Ownership Type</label>
+      <div class="radio-row">
+        <label><input type="radio" name="ownership_type" value="Individual" /> Individual</label>
+        <label><input type="radio" name="ownership_type" value="Business" /> Business</label>
+      </div>
+      <div class="nav"><span>Step 1 of 4</span><button type="button" class="primary" onclick="goStep(2)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage A Page 2 -->
+    <section class="step" data-step="2">
+      <h2>Stage A — Page 2: Law Enforcement Agency Details</h2>
+      <label for="a2_agency">Officer's Agency</label>
+      <input id="a2_agency" name="officer_agency" type="text" />
+
+      <label for="a2_rank">Officer's Rank</label>
+      <input id="a2_rank" name="officer_rank" type="text" />
+
+      <label for="a2_complaint">Police Complaint Number</label>
+      <input id="a2_complaint" name="police_complaint_number" type="text" />
+      <div class="nav"><button type="button" onclick="goStep(1)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(3)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage A Page 3 -->
+    <section class="step" data-step="3">
+      <h2>Stage A — Page 3: Owner Address</h2>
+      <label for="a3_street">Street Address</label>
+      <input id="a3_street" name="street" type="text" />
+
+      <label for="a3_unit_type">Unit Type (Optional)</label>
+      <input id="a3_unit_type" name="unit_type" type="text" />
+
+      <label for="a3_unit_number">Unit Number (Optional)</label>
+      <input id="a3_unit_number" name="unit_number" type="text" />
+
+      <label for="a3_addr2">Address Line 2 (Optional)</label>
+      <input id="a3_addr2" name="address_line_2" type="text" />
+
+      <label for="a3_city">City</label>
+      <input id="a3_city" name="city" type="text" />
+
+      <label for="a3_state">State</label>
+      <select id="a3_state" name="state">
+        <option value="">-- Select State --</option>
+        <option value="MI">Michigan</option>
+        <option value="OH">Ohio</option>
+        <option value="IN">Indiana</option>
+        <option value="IL">Illinois</option>
+        <option value="WI">Wisconsin</option>
+      </select>
+
+      <label for="a3_zip">Zip Code</label>
+      <input id="a3_zip" name="zip_code" type="text" />
+      <div class="nav"><button type="button" onclick="goStep(2)">&larr; Previous</button><button type="button" class="primary" onclick="goStep(4)">Next &rarr;</button></div>
+    </section>
+
+    <!-- Stage A Page 4 -->
+    <section class="step" data-step="4">
+      <h2>Stage A — Page 4: Vehicle, Mechanic &amp; Applicant DLN</h2>
+      <label for="a4_vin">Vehicle VIN</label>
+      <input id="a4_vin" name="vin" type="text" />
+
+      <label for="a4_title_num">Vehicle Title Number</label>
+      <input id="a4_title_num" name="title_number" type="text" />
+
+      <label for="a4_title_state">Vehicle Title State</label>
+      <select id="a4_title_state" name="title_state">
+        <option value="">-- Select State --</option>
+        <option value="MI">Michigan</option>
+        <option value="OH">Ohio</option>
+        <option value="IN">Indiana</option>
+        <option value="IL">Illinois</option>
+      </select>
+
+      <label for="a4_mech">Mechanic Number</label>
+      <input id="a4_mech" name="mechanic_number" type="text" />
+
+      <label>Does the applicant have a Driver's License or State ID (DLN/PID)?</label>
+      <div class="radio-row">
+        <label><input type="radio" name="has_dln" value="Yes" onchange="onHasDlnChange(true)" /> Yes</label>
+        <label><input type="radio" name="has_dln" value="No" onchange="onHasDlnChange(false)" /> No</label>
+      </div>
+      <div id="a4_dln_dynamic_container"></div>
+
+      <label for="a4_mi_dln">Michigan Driver's License / PID Number</label>
+      <input id="a4_mi_dln" name="mi_dln" type="text" />
+
+      <div class="nav">
+        <button type="button" onclick="goStep(3)">&larr; Previous</button>
+        <button type="submit" class="primary" onclick="finishStageA()">Submit Pre-Inspection</button>
+      </div>
+    </section>
+
+    <section class="step" data-step="5">
+      <h2>Stage A — Captured Payload Summary (Mock Submit)</h2>
+      <pre id="summaryJson"></pre>
+      <div class="nav"><button type="button" onclick="goStep(1)">Restart Stage A</button></div>
+    </section>
+  </form>
+
+  <script>
+    function goStep(stepNum) {
+      document.querySelectorAll(".step").forEach((el) => {
+        el.classList.toggle("active", Number(el.dataset.step) === stepNum);
+      });
+      window.location.hash = "stage-a-page-" + stepNum;
+    }
+
+    function onHasDlnChange(isYes) {
+      const container = document.getElementById("a4_dln_dynamic_container");
+      container.innerHTML = "";
+      if (!isYes) return;
+      // Realistic 150ms delayed conditional DOM render
+      setTimeout(() => {
+        container.innerHTML = `
+          <label for="a4_dln_state">State of DLN/PID</label>
+          <select id="a4_dln_state" name="dln_state">
+            <option value="">-- Select State --</option>
+            <option value="MI">Michigan</option>
+            <option value="OH">Ohio</option>
+            <option value="IN">Indiana</option>
+            <option value="IL">Illinois</option>
+          </select>
+          <label for="a4_applicant_dln">Applicant DLN / PID Number</label>
+          <input id="a4_applicant_dln" name="applicant_dln" type="text" />
+        `;
+      }, 150);
+    }
+
+    function finishStageA() {
+      const fd = new FormData(document.getElementById("stageAForm"));
+      const data = Object.fromEntries(fd.entries());
+      document.getElementById("summaryJson").textContent = JSON.stringify(data, null, 2);
+      goStep(5);
+    }
+  </script>
+</body>
+</html>

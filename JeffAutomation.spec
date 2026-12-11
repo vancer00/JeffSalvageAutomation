@@ -1,0 +1,79 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for standalone portable JeffAutomation.exe (Issue #17)."""
+
+from pathlib import Path
+
+ROOT = Path(SPECPATH).resolve()
+
+datas = [
+    (str(ROOT / "forms" / "tr13a_0826.json"), "forms"),
+    (str(ROOT / "forms" / "tr13b_0417.json"), "forms"),
+    (str(ROOT / "local-hub" / "app"), "local-hub/app"),
+    (str(ROOT / "ui" / "dist"), "ui/dist"),
+]
+
+hiddenimports = [
+    "shared",
+    "shared.schemas",
+    "shared.vin",
+    "shared.parsers",
+    "shared.dates",
+    "shared.crops",
+    "uvicorn.logging",
+    "uvicorn.loops",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols",
+    "uvicorn.protocols.http",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan",
+    "uvicorn.lifespan.on",
+    "websockets",
+    "fastapi",
+    "starlette",
+    "multipart",
+    "pymupdf",
+    "PIL",
+    "numpy",
+    "pystray",
+    "pystray._win32",
+    "webview",
+    "webview.platforms.edgechromium",
+]
+
+a = Analysis(
+    [str(ROOT / "desktop-app" / "app" / "main.py")],
+    pathex=[str(ROOT), str(ROOT / "desktop-app")],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["tkinter", "matplotlib", "scipy", "cv2"],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="JeffAutomation",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

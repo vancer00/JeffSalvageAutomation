@@ -50,6 +50,7 @@ build/
 node_modules/
 ui/dist/
 browser-extension/dist/
+browser-extension/sidepanel/
 *.tsbuildinfo
 npm-debug.log*
 pnpm-debug.log*
