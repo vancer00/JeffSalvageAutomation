@@ -18,6 +18,8 @@ A 100% in-house, zero-data-bleed workflow tailored to Jeff's **Michigan Salvage 
 | **8. Portal Wizard Filling** | Auto-detects active wizard page (`Stage A 1–4` or `Stage B 1–7`); offers manual **Fill Page** button + optional **Auto-fill on page load** toggle (with sequential execution for conditional fields). **Never** auto-clicks `Next` or `Submit`. |
 | **9. Dates (`Stage B Page 2`)** | Safely parses US handwritten dates into canonical `YYYY-MM-DD` (showing human-readable `Dec 10, 2026` confirmation) and formats per mapped portal field (`DD-MM-YYYY`, `MM/DD/YYYY`, `MM-DD-YYYY`, or `YYYY-MM-DD`). |
 | **10. Officer Static Profile** | Saves `Agency`, `Rank`, `Police Complaint Number`, `Badge Number` (plus optional `SVI Number` & `Telephone Number`) locally, auto-filling every case with an inline per-case override on `Police Complaint Number`. |
+| **11. Stage A Page 4 DLN** | **Confirmed:** Every applicant provides a Driver's License or State ID (PID)—**even for Business ownership** (an individual representative's DLN/PID is still submitted). Combined Owner+DLN splitter always extracts DLN/PID regardless of `Business` vs. `Individual` status (`has_dln=True` whenever present, defaulting state to `MI` for `[A-Z]\d{12}`). |
+| **12. Stage B Page 6 Parts** | **Confirmed:** Selecting `Yes` for Federal Theft Law `PARTS LABELING` on the State portal **dynamically opens all 14 component part input boxes** (`Left Front Fender` → `Pickup Cargo Box`). Sequential conditional filler selects `Yes`, waits for the 14 boxes to open, and fills all 14 automatically. |
 
 ---
 
@@ -26,9 +28,9 @@ A 100% in-house, zero-data-bleed workflow tailored to Jeff's **Michigan Salvage 
 Inspecting the actual blank forms surfaced **8 critical nuances** baked directly into our schemas and extraction logic:
 
 1. **Combined Owner Name + DLN/PID Line (`TR-13A` Page 1, Part 1):**
-   - `Owner's name and driver's license number or ID number` share **one single box** on `TR-13A`. Our parser explicitly splits `owner_name` from `applicant_dln_or_pid` (detecting Michigan's `[A-Z]\d{12}` format → `has_dln=True`, `dln_state="MI"`) so a DLN is never pasted into the portal's `Owner Name` field.
-2. **Owner Phone Number Across Old & New `TR-13A` Revisions:**
-   - Older `TR-13A` revisions include a printed Owner Phone box, whereas `TR-13A (Rev. 08/26)` removed it. Our semantic VLM extractor pulls `owner_phone` automatically whenever an older revision has it (or from margins/shop invoices), and the UI surfaces an unflagged **quick-paste Owner Phone input** at the top of Stage A Page 1 when a `Rev. 08/26` form doesn't.
+   - `Owner's name and driver's license number or ID number` share **one single box** on `TR-13A`, and **every application includes a DLN or State ID—even when the owner is a Business**. Our parser splits `owner_name` from `applicant_dln_or_pid` for both Individual and Business owners (detecting Michigan's `[A-Z]\d{12}` format → `has_dln=True`, `dln_state="MI"`) so a DLN never bleeds into `Owner Name` and Business cases never mistakenly suppress the DLN.
+2. **Owner Phone Number Across Old & New `TR-13A` Revisions (Confirmed):**
+   - Older `TR-13A` revisions include a printed Owner Phone box, whereas `TR-13A (Rev. 08/26)` removed it—when missing from the form, Jeff grabs the phone number from the applicant's email. Our semantic VLM extractor pulls `owner_phone` automatically whenever an older revision has it, and the UI surfaces an unflagged **quick-paste Owner Phone input** at the top of Stage A Page 1 for email copy-paste.
 3. **No Separate `Title Issuing State` Box on `TR-13A`:**
    - `TR-13A` Page 1 only asks for `Current title number:`. `title_state` is pulled from the attached **Vehicle Title PDF** when present (or state prefix written beside the title #), defaulting to `MI` with an amber confirm badge when inferred.
 4. **3-Page `TR-13A` Dual-VIN Check & Dual-Mechanic Support (`Page 1` + `Page 2` + `Page 3`):**
@@ -38,8 +40,8 @@ Inspecting the actual blank forms surfaced **8 critical nuances** baked directly
 5. **INVERTED Public VIN Plate Checkbox on `TR-13B`:**
    - Paper `TR-13B` Row 4 reads: `PUBLIC VIN (IF PUBLIC VIN PLATE IS MISSING, [ ] CHECK HERE)` + `REASON GIVEN FOR MISSING VIN PLATE`.
    - Boolean mapping is explicitly inverted for Stage B Page 5: **Unchecked on paper → Portal `Has Public VIN Plate = Yes`**; **Checked on paper → Portal `Has Public VIN Plate = No`** (plus captures `missing_vin_plate_reason` if the portal reveals a conditional reason field).
-6. **Conditional 14-Part Federal Theft Law Table on `TR-13B` (Stage B Page 6):**
-   - When `PARTS LABELING` is checked **`Yes`** on `TR-13B`, 14 component lines sit directly underneath (`Left/Right Front Fender`, `Left/Right Front Door`, `Left/Right Rear Door`, `Trunk Floor Pan`, `Left/Right Rear Quarter`, `Front/Rear Bumper`, `Hood`, `Deck Lid / Tailgate`, `Pickup Cargo Box`). All 14 lines are extracted into `StageBData` so if selecting `Yes` on Stage B Page 6 expands conditional part inputs on the State portal, the extension can map and auto-fill all 14 too.
+6. **Confirmed 14-Part Federal Theft Law Expansion on `TR-13B` (Stage B Page 6):**
+   - When `PARTS LABELING` is checked **`Yes`** on `TR-13B`, 14 component lines sit directly underneath (`Left/Right Front Fender`, `Left/Right Front Door`, `Left/Right Rear Door`, `Trunk Floor Pan`, `Left/Right Rear Quarter`, `Front/Rear Bumper`, `Hood`, `Deck Lid / Tailgate`, `Pickup Cargo Box`)—and **selecting `Yes` on Stage B Page 6 of the State portal opens all 14 input boxes**. All 14 lines are extracted, cross-checked against the vehicle's Public VIN / replacement part IDs, and filled sequentially once the conditional boxes expand.
 7. **Implicit `MI` State Defaults on `TR-13B`:**
    - `DRIVERS LICENSE OR PID NUMBER OF APPLICANT` has no separate state box (auto-infers `MI` for `[A-Z]\d{12}` or parses written 2-letter state prefix).
    - `INSPECTION LOCATION - CITY & ZIP` has no printed state box (auto-defaults `Inspection State = "MI"`).
