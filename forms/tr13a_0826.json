@@ -1,0 +1,50 @@
+{
+  "form_id": "TR-13A",
+  "revision": "08/26",
+  "page_count": 3,
+  "notes": "Normalized (x1, y1, x2, y2) crop boxes measured directly from Michigan TR-13A (Rev. 08/26) PDF widgets with label padding for human-in-the-loop review.",
+  "pages": {
+    "0": {
+      "owner_name_and_dln": {"bbox": [0.052, 0.304, 0.708, 0.348], "label": "Owner's name and DLN/PID"},
+      "title_number": {"bbox": [0.710, 0.304, 0.948, 0.348], "label": "Current title number"},
+      "owner_street": {"bbox": [0.052, 0.346, 0.564, 0.389], "label": "Owner's address (street)"},
+      "owner_city": {"bbox": [0.564, 0.346, 0.948, 0.389], "label": "City"},
+      "owner_state": {"bbox": [0.052, 0.388, 0.120, 0.431], "label": "State"},
+      "owner_zip": {"bbox": [0.118, 0.388, 0.242, 0.431], "label": "ZIP code"},
+      "vin": {"bbox": [0.240, 0.388, 0.520, 0.431], "label": "Vehicle identification number"},
+      "year": {"bbox": [0.518, 0.388, 0.585, 0.431], "label": "Year"},
+      "make": {"bbox": [0.585, 0.388, 0.770, 0.431], "label": "Make"},
+      "model": {"bbox": [0.770, 0.388, 0.948, 0.431], "label": "Model"},
+      "vehicle_color": {"bbox": [0.052, 0.429, 0.442, 0.472], "label": "Vehicle color (top/bottom)"},
+      "dealer_number": {"bbox": [0.440, 0.429, 0.948, 0.472], "label": "Dealer number (if applicable)"},
+      "failed_previous_inspection": {"bbox": [0.052, 0.470, 0.948, 0.498], "label": "Failed previous salvage inspection"},
+      "repairs_explanation": {"bbox": [0.052, 0.525, 0.948, 0.716], "label": "Part 2: Repairs conducted"},
+      "repairer_printed_name": {"bbox": [0.052, 0.712, 0.598, 0.752], "label": "Printed name of person responsible for repairs"},
+      "date_repairs_completed": {"bbox": [0.598, 0.712, 0.948, 0.752], "label": "Date repairs completed"}
+    },
+    "1": {
+      "major_parts_table": {"bbox": [0.052, 0.218, 0.948, 0.878], "label": "Part 3: Major component parts table"},
+      "major_part_row_1": {"bbox": [0.054, 0.246, 0.946, 0.329], "label": "Major part row 1"},
+      "major_part_row_2": {"bbox": [0.054, 0.324, 0.946, 0.407], "label": "Major part row 2"},
+      "major_part_row_3": {"bbox": [0.054, 0.402, 0.946, 0.485], "label": "Major part row 3"},
+      "major_part_row_4": {"bbox": [0.054, 0.480, 0.946, 0.563], "label": "Major part row 4"},
+      "major_part_row_5": {"bbox": [0.054, 0.558, 0.946, 0.641], "label": "Major part row 5"},
+      "major_part_row_6": {"bbox": [0.054, 0.636, 0.946, 0.719], "label": "Major part row 6"},
+      "major_part_row_7": {"bbox": [0.054, 0.714, 0.946, 0.796], "label": "Major part row 7"},
+      "major_part_row_8": {"bbox": [0.054, 0.791, 0.946, 0.875], "label": "Major part row 8"}
+    },
+    "2": {
+      "mechanic_page3_vin": {"bbox": [0.052, 0.222, 0.360, 0.268], "label": "Part 4 Vehicle identification number"},
+      "mechanic_vehicle_specs": {"bbox": [0.052, 0.264, 0.948, 0.310], "label": "Part 4 Year/Make/Model/Body/Color"},
+      "mechanic_1_name": {"bbox": [0.052, 0.348, 0.336, 0.394], "label": "Mechanic 1 printed name"},
+      "mechanic_1_cert_number": {"bbox": [0.338, 0.348, 0.578, 0.394], "label": "Mechanic 1 certificate number"},
+      "mechanic_1_expiration": {"bbox": [0.578, 0.336, 0.714, 0.394], "label": "Mechanic 1 cert expiration"},
+      "mechanic_1_facility": {"bbox": [0.714, 0.336, 0.948, 0.394], "label": "Mechanic 1 repair facility #"},
+      "mechanic_2_name": {"bbox": [0.052, 0.402, 0.336, 0.448], "label": "Mechanic 2 printed name"},
+      "mechanic_2_cert_number": {"bbox": [0.338, 0.402, 0.578, 0.448], "label": "Mechanic 2 certificate number"},
+      "mechanic_2_expiration": {"bbox": [0.578, 0.392, 0.714, 0.448], "label": "Mechanic 2 cert expiration"},
+      "mechanic_2_facility": {"bbox": [0.714, 0.392, 0.948, 0.448], "label": "Mechanic 2 repair facility #"},
+      "part4_repairs_inspected": {"bbox": [0.052, 0.630, 0.948, 0.828], "label": "Part 4: Repairs inspected"}
+    }
+  }
+}

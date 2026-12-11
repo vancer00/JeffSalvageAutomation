@@ -1,0 +1,193 @@
+"""Offline mocked unit tests for the stateless LAN 4080 inference worker (Issue #6)."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import sys
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+WORKER_DIR = REPO_ROOT / "inference-worker"
+
+
+def _load_worker_modules() -> tuple[Any, Any]:
+    """Import inference-worker/app cleanly without clashing with local-hub/app."""
+    pkg_name = "inference_worker_pkg"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            WORKER_DIR / "app" / "__init__.py",
+            submodule_search_locations=[str(WORKER_DIR / "app")],
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+
+    cfg_mod = importlib.import_module(f"{pkg_name}.config")
+    main_mod = importlib.import_module(f"{pkg_name}.main")
+    return cfg_mod, main_mod
+
+
+class MockVisionClient:
+    """Deterministic fake Ollama vision client for 100% offline worker tests."""
+
+    def __init__(self, responses: list[dict[str, Any]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[str, int]] = []
+
+    async def is_healthy(self) -> bool:
+        return True
+
+    async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]:
+        self.calls.append((prompt[:40], len(images_png)))
+        if not self._responses:
+            return {}
+        return self._responses.pop(0)
+
+
+def _sample_png_bytes() -> bytes:
+    img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_worker_auth_enforced_and_health_open() -> None:
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="super-secret-lan-token", ollama_keep_alive="3m")
+    app = main_mod.create_worker_app(settings=settings, vision_client=MockVisionClient([]))
+    client = TestClient(app)
+
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.json()["status"] == "ok"
+    assert h.json()["keep_alive"] == "3m"
+
+    # Missing & wrong bearer tokens rejected with 401
+    png = _sample_png_bytes()
+    assert (
+        client.post("/v1/classify", files={"file": ("p.png", png, "image/png")}).status_code == 401
+    )
+    assert (
+        client.post(
+            "/v1/classify",
+            headers={"Authorization": "Bearer wrong-token"},
+            files={"file": ("p.png", png, "image/png")},
+        ).status_code
+        == 401
+    )
+
+
+def test_tr13a_p1_combined_owner_dln_and_pass2_vin_reread() -> None:
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    mock = MockVisionClient(
+        [
+            # Pass 1 TR-13A P1 with corrupted VIN ('B' instead of '8') & business + MI DLN
+            {
+                "form_revision": "08/26",
+                "owner_name_and_dln_raw": "ACME AUTO SALES LLC  M456789012345",
+                "owner_phone": "",
+                "owner_phone_source": "missing",
+                "title_number": "MI-55443322",
+                "title_state": "",
+                "street": "123 Main St Suite 4",
+                "city": "Lansing",
+                "state": "MI",
+                "zip_code": "48911",
+                "vin": "1HGCMB2633A004352",
+                "year": "2003",
+                "make": "Honda",
+                "model": "Accord",
+                "repairs_explanation": "Replaced hood and front bumper",
+            },
+            # Pass 2 zoomed VIN crop fixes B -> 8!
+            {"value": "1HGCM82633A004352"},
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("tr13a_p1.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13A_P1"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["kind"] == "TR-13A_P1"
+    assert "vin" in body["pass2_rereads"]
+    fields = body["fields"]
+    assert fields["owner_name"] == "ACME AUTO SALES LLC"
+    assert fields["ownership_type"] == "Business"
+    assert fields["has_dln"] is True
+    assert fields["dln_state"] == "MI"
+    assert fields["applicant_dln"] == "M456789012345"
+    assert fields["vin"] == "1HGCM82633A004352"
+    assert fields["title_state"] == "MI"
+    assert fields["title_state_inferred"] is True
+
+
+def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    mock = MockVisionClient(
+        [
+            # Pass 1: control_number blank -> triggers Pass 2 red-boosted crop!
+            # Paper missing checkbox is True -> has_public_vin_plate MUST become False!
+            {
+                "control_number": "",
+                "applicant_full_name": "John Allen Doe",
+                "dln_raw": "D-111-222-333-444",
+                "public_vin_plate_missing_checked": True,
+                "missing_vin_plate_reason": "Damaged dash replaced",
+                "public_vin": "1HGCM82633A004352",
+                "federal_cert_label_vin": "1HGCM82633A004352",
+                "records_inspection_date": "12/10/26",
+                "records_inspection_duration_min": "15",
+                "physical_inspection_date": "12/11/26",
+                "physical_inspection_duration_min": "30",
+                "lein_ncic_check_date": "12/10/26",
+                "inspection_fee": "100",
+                "inspection_street": "900 S Cedar St",
+                "inspection_city_zip": "Lansing 48910",
+                "requires_parts_labeling": True,
+                "parts_labeling": {"left_front_fender": "1HGCM82633A004352", "hood": "DOT-R-1"},
+                "comments": "Passed inspection.",
+            },
+            # Pass 2 red-boosted control number re-read receives 2 images (enhanced + raw RGB)
+            {"value": "540888"},
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("tr13b.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13B"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "control_number" in body["pass2_rereads"]
+    assert mock.calls[1][1] == 2  # Both red-boosted and raw RGB crop sent to VLM
+    fields = body["fields"]
+    assert fields["control_number"] == "540888"
+    assert fields["has_public_vin_plate"] is False
+    assert fields["public_vin_plate_missing_checked"] is True
+    assert fields["applicant_first_name"] == "John"
+    assert fields["applicant_middle_name"] == "Allen"
+    assert fields["applicant_last_name"] == "Doe"
+    assert fields["dln_state"] == "MI"
+    assert fields["dln_number"] == "D111222333444"
+    assert fields["records_inspection_date"] == "2026-12-10"
+    assert fields["inspection_address"]["state"] == "MI"
+    assert fields["requires_parts_labeling"] is True
