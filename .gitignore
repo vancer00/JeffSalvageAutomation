@@ -1,0 +1,65 @@
+# ==============================================================================
+# PRIVACY & ZERO-PII SAFEGUARDS (NEVER COMMIT REAL INSPECTIONS OR SECRETS)
+# ==============================================================================
+*.pdf
+*.PDF
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.bmp
+
+# Temporary local sessions, inbox drop folders, and extracted crops/data
+session/
+temp_session/
+inbox/
+crops/
+*.local.json
+officer-profile.json
+site-mappings.json
+*.sqlite
+*.sqlite3
+*.db
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ==============================================================================
+# PYTHON
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# ==============================================================================
+# NODE / FRONTEND / EXTENSION BUILDS
+# ==============================================================================
+node_modules/
+ui/dist/
+browser-extension/dist/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+
+# ==============================================================================
+# OS & EDITOR ARTIFACTS
+# ==============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
