@@ -1,0 +1,154 @@
+"""Single-process Windows Desktop Companion launcher (Local Hub + WebView2 + System Tray)."""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pystray
+import uvicorn
+import webview
+
+from .tray import DesktopLifecycleController, build_tray_icon_image
+
+SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
+HUB_HOST = "127.0.0.1"
+HUB_PORT = 47821
+HUB_URL = f"http://{HUB_HOST}:{HUB_PORT}"
+
+
+def _load_local_hub_factory() -> Any:
+    """Import local-hub/app/main.py cleanly in both source and PyInstaller frozen builds."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        hub_app_dir = Path(meipass) / "local-hub" / "app"
+    else:
+        hub_app_dir = Path(__file__).resolve().parent.parent.parent / "local-hub" / "app"
+
+    pkg_name = "jeff_local_hub_runtime"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            hub_app_dir / "__init__.py",
+            submodule_search_locations=[str(hub_app_dir)],
+        )
+        if not spec or not spec.loader:
+            raise RuntimeError(f"Could not load local-hub from {hub_app_dir}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+    main_mod = importlib.import_module(f"{pkg_name}.main")
+    return main_mod.create_hub_app
+
+
+def acquire_single_instance_lock(mutex_name: str = SINGLE_INSTANCE_MUTEX) -> tuple[bool, Any]:
+    """Ensure only one JeffAutomation instance runs on Windows; return (is_primary, handle)."""
+    if sys.platform != "win32":
+        return True, None
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    handle = kernel32.CreateMutexW(None, False, mutex_name)
+    error_already_exists = 183
+    if kernel32.GetLastError() == error_already_exists:
+        return False, handle
+    return True, handle
+
+
+def signal_existing_instance_to_focus() -> bool:
+    """Ask the running tray instance on 127.0.0.1:47821 to restore its Desktop Companion window."""
+    try:
+        resp = httpx.post(f"{HUB_URL}/api/window/focus", timeout=2.0)
+        return resp.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            resp = httpx.get(f"{HUB_URL}/api/health", timeout=0.5)
+            if resp.status_code == 200:
+                return True
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.15)
+    return False
+
+
+def main() -> int:
+    is_primary, _mutex_handle = acquire_single_instance_lock()
+    if not is_primary:
+        signal_existing_instance_to_focus()
+        return 0
+
+    create_hub_app = _load_local_hub_factory()
+    hub_app = create_hub_app()
+    store = hub_app.state.store
+
+    uvicorn_cfg = uvicorn.Config(
+        hub_app,
+        host=HUB_HOST,
+        port=HUB_PORT,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uvicorn_cfg)
+
+    def _shutdown_server() -> None:
+        server.should_exit = True
+
+    controller = DesktopLifecycleController(
+        purge_callback=store.purge_all_session,
+        shutdown_server_callback=_shutdown_server,
+    )
+
+    @hub_app.post("/api/window/focus")
+    async def focus_window() -> dict[str, bool]:
+        controller.show_window()
+        return {"focused": True}
+
+    server_thread = threading.Thread(target=server.run, daemon=True)
+    server_thread.start()
+    wait_for_hub_ready()
+
+    tray_menu = pystray.Menu(
+        pystray.MenuItem(
+            "Open JeffAutomation", lambda _icon, _item: controller.show_window(), default=True
+        ),
+        pystray.MenuItem(
+            "End Shift & Quit (Wipe Local Files)",
+            lambda _icon, _item: controller.end_shift_and_quit(),
+        ),
+    )
+    tray_icon = pystray.Icon(
+        "JeffAutomation",
+        build_tray_icon_image(),
+        "JeffAutomation (127.0.0.1:47821)",
+        tray_menu,
+    )
+    controller.attach_tray(tray_icon)
+    tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
+    tray_thread.start()
+
+    window = webview.create_window(
+        "JeffAutomation — Michigan Salvage Inspection Assistant",
+        url=f"{HUB_URL}/?mode=desktop",
+        width=1360,
+        height=860,
+        min_size=(960, 620),
+    )
+    controller.attach_window(window)
+    window.events.closing += controller.handle_window_closing
+
+    webview.start(gui="edgechromium")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

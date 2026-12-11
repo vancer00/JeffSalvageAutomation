@@ -1,0 +1,483 @@
+import React, { useEffect, useState } from "react";
+import type { DateFormat, HubConfig, InspectionCase, OfficerProfile, StageBData } from "../types";
+import { FieldWithCrop } from "./FieldWithCrop";
+
+interface StageBReviewProps {
+  caseData: InspectionCase;
+  profile: OfficerProfile;
+  hubConfig: HubConfig;
+  activePortalPage?: string;
+  onPatchStageB: (patch: Record<string, unknown>) => void;
+}
+
+type StageBTab = "B1" | "B2" | "B3" | "B4" | "B5" | "B6" | "B7";
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatDatePreview(iso: string, fmt: DateFormat): { label: string; portal: string } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (!m) return null;
+  const [, y, mm, dd] = m;
+  const monthIdx = Number(mm) - 1;
+  const label = `${MONTHS[monthIdx] ?? mm} ${Number(dd)}, ${y}`;
+  let portal = `${dd}-${mm}-${y}`;
+  if (fmt === "MM/DD/YYYY") portal = `${mm}/${dd}/${y}`;
+  else if (fmt === "MM-DD-YYYY") portal = `${mm}-${dd}-${y}`;
+  else if (fmt === "YYYY-MM-DD") portal = `${y}-${mm}-${dd}`;
+  return { label, portal };
+}
+
+export const StageBReview: React.FC<StageBReviewProps> = ({
+  caseData,
+  profile,
+  hubConfig,
+  activePortalPage,
+  onPatchStageB
+}) => {
+  const b: StageBData = caseData.stage_b!;
+  const [tab, setTab] = useState<StageBTab>("B1");
+
+  useEffect(() => {
+    if (activePortalPage && ["B1", "B2", "B3", "B4", "B5", "B6", "B7"].includes(activePortalPage)) {
+      setTab(activePortalPage as StageBTab);
+    }
+  }, [activePortalPage]);
+
+  const flagsFor = (field: string) => caseData.flags.filter((f) => f.field === field);
+
+  const renderDateField = (
+    field: "records_inspection_date" | "physical_inspection_date" | "lein_ncic_check_date",
+    label: string
+  ) => {
+    const val = b[field];
+    const fmt: DateFormat = hubConfig.date_formats[field] ?? "DD-MM-YYYY";
+    const preview = formatDatePreview(val, fmt);
+    return (
+      <FieldWithCrop
+        label={label}
+        crop={caseData.crops[field]}
+        flags={flagsFor(field)}
+        badge={
+          preview ? (
+            <span className="date-confirm">
+              {preview.label} → {preview.portal}
+            </span>
+          ) : undefined
+        }
+      >
+        <input
+          placeholder="YYYY-MM-DD"
+          value={val}
+          onChange={(e) => onPatchStageB({ [field]: e.target.value })}
+        />
+      </FieldWithCrop>
+    );
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div className="tabs">
+        {(
+          [
+            ["B1", "P1: Ctrl #"],
+            ["B2", "P2: Dates/Fee"],
+            ["B3", "P3: Address"],
+            ["B4", "P4: Applicant"],
+            ["B5", "P5: VINs"],
+            ["B6", "P6: Parts/Notes"],
+            ["B7", "P7: Badge"]
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={`tab-btn ${tab === id ? "active" : ""}`}
+            onClick={() => setTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "B1" && (
+        <FieldWithCrop
+          label="Red Control Number (Top-Right of TR-13B)"
+          crop={caseData.crops.control_number}
+          flags={flagsFor("control_number")}
+        >
+          <input
+            className="mono"
+            style={{ fontSize: 16, fontWeight: 700, color: "#b91c1c" }}
+            value={b.control_number}
+            onChange={(e) => onPatchStageB({ control_number: e.target.value.trim() })}
+          />
+        </FieldWithCrop>
+      )}
+
+      {tab === "B2" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="row-2">
+            <FieldWithCrop
+              label="Record Inspection Duration (min)"
+              crop={caseData.crops.records_inspection_duration_min}
+            >
+              <input
+                type="number"
+                value={b.records_inspection_duration_min ?? ""}
+                onChange={(e) =>
+                  onPatchStageB({
+                    records_inspection_duration_min: e.target.value ? Number(e.target.value) : null
+                  })
+                }
+              />
+            </FieldWithCrop>
+            {renderDateField("records_inspection_date", "Record Inspection Date")}
+          </div>
+
+          <div className="row-2">
+            <FieldWithCrop
+              label="Physical Inspection Duration (min)"
+              crop={caseData.crops.physical_inspection_duration_min}
+            >
+              <input
+                type="number"
+                value={b.physical_inspection_duration_min ?? ""}
+                onChange={(e) =>
+                  onPatchStageB({
+                    physical_inspection_duration_min: e.target.value ? Number(e.target.value) : null
+                  })
+                }
+              />
+            </FieldWithCrop>
+            {renderDateField("physical_inspection_date", "Physical Inspection Date")}
+          </div>
+
+          <div className="row-2">
+            <FieldWithCrop label="Dealer Number (Optional)" crop={caseData.crops.dealer_number}>
+              <input
+                value={b.dealer_number}
+                onChange={(e) => onPatchStageB({ dealer_number: e.target.value })}
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="Inspection Fee" crop={caseData.crops.inspection_fee}>
+              <input
+                value={b.inspection_fee}
+                onChange={(e) => onPatchStageB({ inspection_fee: e.target.value })}
+              />
+            </FieldWithCrop>
+          </div>
+
+          {renderDateField("lein_ncic_check_date", "LEIN / NCIC Check Date")}
+        </div>
+      )}
+
+      {tab === "B3" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <FieldWithCrop label="Inspection Street Address" crop={caseData.crops.inspection_street}>
+            <input
+              value={b.inspection_address.street}
+              onChange={(e) =>
+                onPatchStageB({
+                  inspection_address: { ...b.inspection_address, street: e.target.value }
+                })
+              }
+            />
+          </FieldWithCrop>
+          <div className="row-3">
+            <FieldWithCrop label="City" crop={caseData.crops.inspection_city_zip}>
+              <input
+                value={b.inspection_address.city}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: { ...b.inspection_address, city: e.target.value }
+                  })
+                }
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="State (Default MI)">
+              <input
+                value={b.inspection_address.state}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: {
+                      ...b.inspection_address,
+                      state: e.target.value.toUpperCase(),
+                      state_inferred: false
+                    }
+                  })
+                }
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="ZIP Code">
+              <input
+                value={b.inspection_address.zip_code}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: { ...b.inspection_address, zip_code: e.target.value }
+                  })
+                }
+              />
+            </FieldWithCrop>
+          </div>
+          <div className="row-3">
+            <FieldWithCrop label="Unit Type (Optional)">
+              <input
+                value={b.inspection_address.unit_type}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: { ...b.inspection_address, unit_type: e.target.value }
+                  })
+                }
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="Unit # (Optional)">
+              <input
+                value={b.inspection_address.unit_number}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: { ...b.inspection_address, unit_number: e.target.value }
+                  })
+                }
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="Address Line 2 (Optional)">
+              <input
+                value={b.inspection_address.address_line_2}
+                onChange={(e) =>
+                  onPatchStageB({
+                    inspection_address: {
+                      ...b.inspection_address,
+                      address_line_2: e.target.value
+                    }
+                  })
+                }
+              />
+            </FieldWithCrop>
+          </div>
+        </div>
+      )}
+
+      {tab === "B4" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <FieldWithCrop
+            label="Applicant Name (Split into First / Middle / Last)"
+            crop={caseData.crops.applicant_full_name}
+          >
+            <div className="row-3">
+              <input
+                placeholder="First Name"
+                value={b.applicant_first_name}
+                onChange={(e) => onPatchStageB({ applicant_first_name: e.target.value })}
+              />
+              <input
+                placeholder="Middle (Optional)"
+                value={b.applicant_middle_name}
+                onChange={(e) => onPatchStageB({ applicant_middle_name: e.target.value })}
+              />
+              <input
+                placeholder="Last Name"
+                value={b.applicant_last_name}
+                onChange={(e) => onPatchStageB({ applicant_last_name: e.target.value })}
+              />
+            </div>
+          </FieldWithCrop>
+
+          <FieldWithCrop label="Applicant Driver's License / PID" crop={caseData.crops.dln_number}>
+            <div className="row-3">
+              <select
+                value={b.has_dln ? "yes" : "no"}
+                onChange={(e) => onPatchStageB({ has_dln: e.target.value === "yes" })}
+              >
+                <option value="yes">Has DLN: Yes</option>
+                <option value="no">Has DLN: No</option>
+              </select>
+              <input
+                placeholder="State (MI)"
+                disabled={!b.has_dln}
+                value={b.dln_state}
+                onChange={(e) => onPatchStageB({ dln_state: e.target.value.toUpperCase() })}
+              />
+              <input
+                className="mono"
+                placeholder="DLN / PID #"
+                disabled={!b.has_dln}
+                value={b.dln_number}
+                onChange={(e) => onPatchStageB({ dln_number: e.target.value.toUpperCase() })}
+              />
+            </div>
+          </FieldWithCrop>
+        </div>
+      )}
+
+      {tab === "B5" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <FieldWithCrop
+            label="Has Public VIN Plate? (Inverted from TR-13B 'Missing' Checkbox)"
+            crop={caseData.crops.public_vin}
+            flags={flagsFor("public_vin")}
+            onApplySuggestion={(sug) => onPatchStageB({ public_vin: sug })}
+            badge={
+              <span className="muted">
+                Paper &quot;Missing&quot; box:{" "}
+                <strong>{b.public_vin_plate_missing_checked ? "CHECKED" : "Unchecked"}</strong>
+              </span>
+            }
+          >
+            <div className="row-2">
+              <select
+                value={b.has_public_vin_plate ? "yes" : "no"}
+                onChange={(e) =>
+                  onPatchStageB({ has_public_vin_plate: e.target.value === "yes" })
+                }
+              >
+                <option value="yes">Portal: Yes (Public VIN Plate Present)</option>
+                <option value="no">Portal: No (Public VIN Plate Missing)</option>
+              </select>
+              <input
+                className="mono"
+                placeholder="Public VIN"
+                value={b.public_vin}
+                onChange={(e) => onPatchStageB({ public_vin: e.target.value.toUpperCase() })}
+              />
+            </div>
+          </FieldWithCrop>
+
+          {!b.has_public_vin_plate && (
+            <FieldWithCrop
+              label="Reason Given for Missing VIN Plate"
+              crop={caseData.crops.missing_vin_plate_reason}
+            >
+              <input
+                value={b.missing_vin_plate_reason}
+                onChange={(e) => onPatchStageB({ missing_vin_plate_reason: e.target.value })}
+              />
+            </FieldWithCrop>
+          )}
+
+          <div className="row-2">
+            <FieldWithCrop label="Engine Number" crop={caseData.crops.engine_number}>
+              <input
+                className="mono"
+                value={b.engine_number}
+                onChange={(e) => onPatchStageB({ engine_number: e.target.value.toUpperCase() })}
+              />
+            </FieldWithCrop>
+            <FieldWithCrop
+              label="Unibody / Secondary VIN (Optional)"
+              crop={caseData.crops.unibody_secondary_vin}
+            >
+              <input
+                className="mono"
+                value={b.unibody_secondary_vin}
+                onChange={(e) =>
+                  onPatchStageB({ unibody_secondary_vin: e.target.value.toUpperCase() })
+                }
+              />
+            </FieldWithCrop>
+          </div>
+
+          <div className="row-2">
+            <FieldWithCrop label="Frame / Secondary VIN" crop={caseData.crops.frame_secondary_vin}>
+              <input
+                className="mono"
+                value={b.frame_secondary_vin}
+                onChange={(e) =>
+                  onPatchStageB({ frame_secondary_vin: e.target.value.toUpperCase() })
+                }
+              />
+            </FieldWithCrop>
+            <FieldWithCrop label="Transmission Number" crop={caseData.crops.transmission_number}>
+              <input
+                className="mono"
+                value={b.transmission_number}
+                onChange={(e) =>
+                  onPatchStageB({ transmission_number: e.target.value.toUpperCase() })
+                }
+              />
+            </FieldWithCrop>
+          </div>
+
+          <FieldWithCrop
+            label="VIN from Federal Certificate Label"
+            crop={caseData.crops.federal_cert_label_vin}
+          >
+            <input
+              className="mono"
+              value={b.federal_cert_label_vin}
+              onChange={(e) =>
+                onPatchStageB({ federal_cert_label_vin: e.target.value.toUpperCase() })
+              }
+            />
+          </FieldWithCrop>
+        </div>
+      )}
+
+      {tab === "B6" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <FieldWithCrop
+            label="Required Major Component Parts Labeling (Federal Theft Law)"
+            crop={caseData.crops.requires_parts_labeling}
+          >
+            <select
+              value={b.requires_parts_labeling ? "yes" : "no"}
+              onChange={(e) =>
+                onPatchStageB({ requires_parts_labeling: e.target.value === "yes" })
+              }
+            >
+              <option value="no">No</option>
+              <option value="yes">Yes (Opens all 14 Component Part Boxes on Portal)</option>
+            </select>
+          </FieldWithCrop>
+
+          {b.requires_parts_labeling && (
+            <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <strong>14 Observed Major Component Part Numbers</strong>
+              <div className="row-2">
+                {b.parts_labeling_items.map((item, idx) => (
+                  <FieldWithCrop
+                    key={item.key}
+                    label={item.label}
+                    crop={caseData.crops[`part_${item.key}`]}
+                  >
+                    <input
+                      className="mono"
+                      value={item.observed_number}
+                      onChange={(e) => {
+                        const updated = b.parts_labeling_items.map((p, i) =>
+                          i === idx ? { ...p, observed_number: e.target.value.toUpperCase() } : p
+                        );
+                        onPatchStageB({ parts_labeling_items: updated });
+                      }}
+                    />
+                  </FieldWithCrop>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <FieldWithCrop label="Free-Form Comments" crop={caseData.crops.comments}>
+            <textarea
+              rows={3}
+              value={b.comments}
+              onChange={(e) => onPatchStageB({ comments: e.target.value })}
+            />
+          </FieldWithCrop>
+        </div>
+      )}
+
+      {tab === "B7" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <FieldWithCrop
+            label="Officer's Badge Number (Static Profile Default)"
+            crop={caseData.crops.officer_badge_number}
+          >
+            <input
+              value={b.officer_badge_number || profile.badge_number}
+              onChange={(e) => onPatchStageB({ officer_badge_number: e.target.value })}
+            />
+          </FieldWithCrop>
+        </div>
+      )}
+    </div>
+  );
+};

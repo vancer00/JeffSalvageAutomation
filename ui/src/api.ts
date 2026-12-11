@@ -1,0 +1,178 @@
+import type {
+  HubConfig,
+  HubStateSnapshot,
+  InspectionCase,
+  OfficerProfile,
+  PortalMappings
+} from "./types";
+
+const DEFAULT_HUB_ORIGIN = "http://127.0.0.1:47821";
+
+export function detectUiMode(): "desktop" | "sidepanel" {
+  const params = new URLSearchParams(window.location.search);
+  const explicit = params.get("mode");
+  if (explicit === "sidepanel" || explicit === "desktop") {
+    return explicit;
+  }
+  if (window.location.protocol === "chrome-extension:" || window.location.protocol === "extension:") {
+    return "sidepanel";
+  }
+  return window.innerWidth <= 520 ? "sidepanel" : "desktop";
+}
+
+export function getHubOrigin(): string {
+  if (
+    window.location.protocol === "http:" &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
+    window.location.port === "47821"
+  ) {
+    return window.location.origin;
+  }
+  return DEFAULT_HUB_ORIGIN;
+}
+
+export function assetUrl(relativeOrApiPath: string): string {
+  if (!relativeOrApiPath) return "";
+  if (relativeOrApiPath.startsWith("http://127.0.0.1")) return relativeOrApiPath;
+  return `${getHubOrigin()}${relativeOrApiPath}`;
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${getHubOrigin()}${path}`, init);
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Hub API ${res.status}: ${detail}`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function fetchHubState(): Promise<HubStateSnapshot> {
+  return apiJson<HubStateSnapshot>("/api/state");
+}
+
+export async function uploadSingleCase(files: File[]): Promise<InspectionCase> {
+  const fd = new FormData();
+  for (const f of files) {
+    fd.append("files", f, f.name);
+  }
+  return apiJson<InspectionCase>("/api/cases/upload", { method: "POST", body: fd });
+}
+
+export async function uploadBulkBatch(files: File[]): Promise<{
+  cases: InspectionCase[];
+  unassigned_receipts: unknown[];
+  manual_fallback: boolean;
+}> {
+  const fd = new FormData();
+  for (const f of files) {
+    fd.append("files", f, f.name);
+  }
+  return apiJson("/api/batch/upload", { method: "POST", body: fd });
+}
+
+export async function selectCase(caseId: string): Promise<void> {
+  await apiJson(`/api/cases/${encodeURIComponent(caseId)}/select`, { method: "POST" });
+}
+
+export async function patchCase(
+  caseId: string,
+  patch: Record<string, unknown>
+): Promise<InspectionCase> {
+  return apiJson<InspectionCase>(`/api/cases/${encodeURIComponent(caseId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch)
+  });
+}
+
+export async function fetchPortalPayload(caseId: string): Promise<{
+  case_id: string;
+  stage: "stage_a" | "stage_b";
+  flags: { field: string; severity: string; message: string; resolved: boolean }[];
+  pages: Record<string, Record<string, unknown>>;
+}> {
+  return apiJson(`/api/cases/${encodeURIComponent(caseId)}/portal-payload`);
+}
+
+export async function assignReceipt(caseId: string, receiptId: string): Promise<InspectionCase> {
+  return apiJson<InspectionCase>(`/api/cases/${encodeURIComponent(caseId)}/assign-receipt`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ receipt_id: receiptId })
+  });
+}
+
+export async function wipeCase(caseId: string): Promise<void> {
+  await apiJson(`/api/cases/${encodeURIComponent(caseId)}`, { method: "DELETE" });
+}
+
+export async function purgeSession(): Promise<void> {
+  await apiJson("/api/session/purge", { method: "POST" });
+}
+
+export async function saveOfficerProfile(profile: OfficerProfile): Promise<OfficerProfile> {
+  return apiJson<OfficerProfile>("/api/config/officer-profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(profile)
+  });
+}
+
+export async function saveHubConfig(config: HubConfig): Promise<HubConfig> {
+  return apiJson<HubConfig>("/api/config/hub", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(config)
+  });
+}
+
+export async function savePortalMappings(mappings: PortalMappings): Promise<PortalMappings> {
+  return apiJson<PortalMappings>("/api/config/portal-mappings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(mappings)
+  });
+}
+
+export function connectHubWebSocket(
+  onMessage: (event: { type: string; payload: Record<string, unknown> }) => void,
+  onStatusChange: (connected: boolean) => void
+): () => void {
+  let ws: WebSocket | null = null;
+  let closedByCaller = false;
+  let retryTimer: number | null = null;
+
+  const connect = () => {
+    if (closedByCaller) return;
+    const wsUrl = `${getHubOrigin().replace(/^http/, "ws")}/ws`;
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => onStatusChange(true);
+    ws.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.data)) as {
+          type: string;
+          payload: Record<string, unknown>;
+        };
+        onMessage(parsed);
+      } catch {
+        // Ignore malformed messages
+      }
+    };
+    ws.onclose = () => {
+      onStatusChange(false);
+      if (!closedByCaller) {
+        retryTimer = window.setTimeout(connect, 2000);
+      }
+    };
+    ws.onerror = () => {
+      ws?.close();
+    };
+  };
+
+  connect();
+  return () => {
+    closedByCaller = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    ws?.close();
+  };
+}

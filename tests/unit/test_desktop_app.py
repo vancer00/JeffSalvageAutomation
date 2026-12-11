@@ -1,0 +1,95 @@
+"""Unit tests for Desktop Companion System Tray & End-Shift lifecycle (Issue #13)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+DESKTOP_DIR = REPO_ROOT / "desktop-app"
+
+
+def _load_tray_module() -> Any:
+    pkg_name = "desktop_app_pkg"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            DESKTOP_DIR / "app" / "__init__.py",
+            submodule_search_locations=[str(DESKTOP_DIR / "app")],
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+    return importlib.import_module(f"{pkg_name}.tray")
+
+
+class FakeWindow:
+    def __init__(self) -> None:
+        self.hidden = False
+        self.destroyed = False
+        self.shown_count = 0
+
+    def hide(self) -> None:
+        self.hidden = True
+
+    def show(self) -> None:
+        self.hidden = False
+        self.shown_count += 1
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+
+class FakeTray:
+    def __init__(self) -> None:
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def test_close_x_minimizes_to_tray_and_end_shift_wipes_and_exits() -> None:
+    tray_mod = _load_tray_module()
+    purged = []
+    shutdowns = []
+
+    ctrl = tray_mod.DesktopLifecycleController(
+        purge_callback=lambda: (purged.append(True), 3)[1],
+        shutdown_server_callback=lambda: shutdowns.append(True),
+    )
+    win = FakeWindow()
+    tray = FakeTray()
+    ctrl.attach_window(win)
+    ctrl.attach_tray(tray)
+
+    # Clicking 'X' hides window to system tray and keeps Local Hub alive!
+    should_close = ctrl.handle_window_closing()
+    assert should_close is False
+    assert win.hidden is True
+    assert ctrl.window_hidden is True
+    assert purged == []
+    assert shutdowns == []
+
+    # Clicking "Open JeffAutomation" in tray restores window
+    ctrl.show_window()
+    assert win.hidden is False
+    assert win.shown_count == 1
+
+    # Clicking "End Shift & Quit" purges local session, stops tray, destroys window, exits hub
+    removed = ctrl.end_shift_and_quit()
+    assert removed == 3
+    assert purged == [True]
+    assert shutdowns == [True]
+    assert tray.stopped is True
+    assert win.destroyed is True
+    assert ctrl.handle_window_closing() is True
+
+
+def test_tray_icon_generated_in_ram() -> None:
+    tray_mod = _load_tray_module()
+    img = tray_mod.build_tray_icon_image(64)
+    assert img.size == (64, 64)
+    assert img.mode == "RGBA"
