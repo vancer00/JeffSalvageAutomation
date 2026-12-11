@@ -1,0 +1,831 @@
+"""Multi-PDF ingestion, PyMuPDF 300 DPI RGB rendering, auto-grouping & WoL client (Issue #9)."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import uuid
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any, Protocol
+
+import httpx
+import pymupdf
+from PIL import Image
+
+from shared.crops import extract_template_crops, image_to_png_bytes
+from shared.dates import parse_us_date
+from shared.schemas import (
+    AddressData,
+    DocumentArtifact,
+    DocumentKind,
+    FieldCropMeta,
+    GpuStatus,
+    InspectionCase,
+    MajorComponentPartRow,
+    MechanicCertification,
+    PartsLabelingItem,
+    ReceiptPartItem,
+    StageAData,
+    StageBData,
+    UnassignedReceipt,
+    ValidationFlag,
+)
+from shared.vin import cross_check_tr13a_vins, cross_check_tr13b_vins, normalize_vin, validate_vin
+
+from .store import EphemeralSessionStore
+from .wol import send_wol_packet
+
+GpuStatusCallback = Callable[[GpuStatus], Awaitable[None]]
+ProgressCallback = Callable[[str, str, float], Awaitable[None]]
+
+
+class WorkerClientProtocol(Protocol):
+    """Protocol for talking to the LAN 4080 inference worker."""
+
+    async def check_health(self) -> bool: ...
+    async def extract_page(
+        self, png_bytes: bytes, kind_hint: DocumentKind | None = None
+    ) -> dict[str, Any]: ...
+
+
+def render_pdf_pages_rgb(
+    file_bytes: bytes, filename: str = "", dpi: int = 300
+) -> list[Image.Image]:
+    """Render PDF (via PyMuPDF in full RGB color) or open image bytes directly."""
+    lower = (filename or "").lower()
+    if lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")) or not (
+        file_bytes[:4] == b"%PDF"
+    ):
+        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        return [img]
+
+    images: list[Image.Image] = []
+    zoom = dpi / 72.0
+    mat = pymupdf.Matrix(zoom, zoom)
+    with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
+        for page in doc:
+            pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            images.append(img)
+    return images
+
+
+class HttpWorkerClient:
+    """HTTP client communicating with the same-LAN 4080 FastAPI worker."""
+
+    def __init__(self, store: EphemeralSessionStore) -> None:
+        self._store = store
+
+    async def check_health(self) -> bool:
+        cfg = self._store.load_hub_config()
+        url = cfg.worker_url.rstrip("/")
+        if not url:
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=1.5) as client:
+                resp = await client.get(f"{url}/health")
+                return resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
+        except httpx.HTTPError:
+            return False
+
+    async def extract_page(
+        self,
+        png_bytes: bytes,
+        kind_hint: DocumentKind | None = None,
+    ) -> dict[str, Any]:
+        cfg = self._store.load_hub_config()
+        url = cfg.worker_url.rstrip("/")
+        headers = {}
+        if cfg.worker_auth_token:
+            headers["Authorization"] = f"Bearer {cfg.worker_auth_token}"
+        data = {"kind_hint": kind_hint} if kind_hint else {}
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(
+                f"{url}/v1/extract-page",
+                headers=headers,
+                files={"file": ("page.png", png_bytes, "image/png")},
+                data=data,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+
+def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
+    """Deterministically compute actionable review flags for Stage A or Stage B."""
+    flags: list[ValidationFlag] = []
+
+    if case.stage == "stage_a" and case.stage_a is not None:
+        a = case.stage_a
+        if a.vin:
+            v = validate_vin(a.vin, expected_year=a.year, expected_make=a.make)
+            if v.check_digit_valid is False:
+                flags.append(
+                    ValidationFlag(
+                        field="vin",
+                        severity="error",
+                        message=v.warnings[0] if v.warnings else "VIN check digit failed",
+                        suggestions=[c.vin for c in v.repair_candidates],
+                    )
+                )
+            elif v.warnings:
+                flags.append(
+                    ValidationFlag(
+                        field="vin",
+                        severity="warning",
+                        message="; ".join(v.warnings),
+                    )
+                )
+        if a.vin and a.mechanic_page3_vin:
+            xc = cross_check_tr13a_vins(a.vin, a.mechanic_page3_vin, a.year, a.make)
+            a.vin_cross_check_match = xc.all_match
+            for mismatch in xc.mismatches:
+                flags.append(
+                    ValidationFlag(field="vin", severity="error", message=mismatch)
+                )
+        if a.title_state_inferred and a.title_number:
+            flags.append(
+                ValidationFlag(
+                    field="title_state",
+                    severity="warning",
+                    message=(
+                        f"Title State defaulted to {a.title_state} "
+                        "(no Vehicle Title PDF attached)"
+                    ),
+                )
+            )
+        # Note: owner_phone intentionally stays unflagged when blank on TR-13A Rev. 08/26!
+
+    elif case.stage == "stage_b" and case.stage_b is not None:
+        b = case.stage_b
+        if not b.control_number:
+            flags.append(
+                ValidationFlag(
+                    field="control_number",
+                    severity="warning",
+                    message="Top-right red Control Number missing — verify crop",
+                )
+            )
+        if b.public_vin:
+            v = validate_vin(b.public_vin)
+            if v.check_digit_valid is False:
+                flags.append(
+                    ValidationFlag(
+                        field="public_vin",
+                        severity="error",
+                        message=v.warnings[0] if v.warnings else "Public VIN check digit failed",
+                        suggestions=[c.vin for c in v.repair_candidates],
+                    )
+                )
+            xc = cross_check_tr13b_vins(
+                public_vin=b.public_vin,
+                unibody_vin=b.unibody_secondary_vin,
+                frame_vin=b.frame_secondary_vin,
+                fed_cert_vin=b.federal_cert_label_vin,
+            )
+            for mismatch in xc.mismatches:
+                flags.append(
+                    ValidationFlag(field="public_vin", severity="error", message=mismatch)
+                )
+
+        for df in ("records_inspection_date", "physical_inspection_date", "lein_ncic_check_date"):
+            raw_d = getattr(b, df, "")
+            if raw_d:
+                parsed = parse_us_date(raw_d)
+                if not parsed.valid:
+                    flags.append(
+                        ValidationFlag(
+                            field=df,
+                            severity="error",
+                            message=f"Invalid date '{raw_d}': {parsed.error}",
+                        )
+                    )
+
+    case.flags = flags
+    if case.manual_fallback:
+        case.status = "manual_fallback"
+    elif any(f.severity in {"error", "warning"} and not f.resolved for f in flags):
+        case.status = "needs_review"
+    else:
+        case.status = "ready"
+    return flags
+
+
+def _guess_kind_offline(filename: str, page_index: int, total_pages: int) -> DocumentKind:
+    lower = filename.lower()
+    if "13b" in lower or "tr-13b" in lower or "recert" in lower:
+        return "TR-13B"
+    if "receipt" in lower or "invoice" in lower:
+        return "Receipt"
+    if "title" in lower:
+        return "Vehicle_Title"
+    if "13a" in lower or "tr-13a" in lower or total_pages == 3:
+        if page_index == 0:
+            return "TR-13A_P1"
+        if page_index == 1:
+            return "TR-13A_P2"
+        if page_index == 2:
+            return "TR-13A_P3"
+    return "TR-13B" if total_pages == 1 else "TR-13A_P1"
+
+
+class IngestionPipeline:
+    """Coordinates PDF rendering, Wake-on-LAN, 4080 extraction, cropping, and auto-grouping."""
+
+    def __init__(
+        self,
+        store: EphemeralSessionStore,
+        worker_client: WorkerClientProtocol | None = None,
+        wol_sender: Callable[[str, str], bytes] = send_wol_packet,
+        wol_wait_seconds: float = 25.0,
+        wol_poll_interval: float = 1.5,
+        dpi: int = 300,
+    ) -> None:
+        self._store = store
+        self._worker = worker_client or HttpWorkerClient(store)
+        self._wol_sender = wol_sender
+        self._wol_wait_seconds = wol_wait_seconds
+        self._wol_poll_interval = wol_poll_interval
+        self._dpi = dpi
+        self.gpu_status: GpuStatus = "ready"
+
+    async def ensure_worker_ready(
+        self,
+        on_gpu_status: GpuStatusCallback | None = None,
+    ) -> bool:
+        """Probe 4080 worker; send Wake-on-LAN if asleep; degrade cleanly if powered off."""
+        if await self._worker.check_health():
+            self.gpu_status = "ready"
+            if on_gpu_status:
+                await on_gpu_status("ready")
+            return True
+
+        cfg = self._store.load_hub_config()
+        if cfg.worker_mac_address:
+            try:
+                self._wol_sender(cfg.worker_mac_address, cfg.worker_broadcast_ip)
+                self.gpu_status = "waking"
+                if on_gpu_status:
+                    await on_gpu_status("waking")
+                elapsed = 0.0
+                while elapsed < self._wol_wait_seconds:
+                    await asyncio.sleep(self._wol_poll_interval)
+                    elapsed += self._wol_poll_interval
+                    if await self._worker.check_health():
+                        self.gpu_status = "ready"
+                        if on_gpu_status:
+                            await on_gpu_status("ready")
+                        return True
+            except ValueError:
+                pass
+
+        self.gpu_status = "manual"
+        if on_gpu_status:
+            await on_gpu_status("manual")
+        return False
+
+    def _save_template_crops(
+        self,
+        case_id: str,
+        doc_id: str,
+        page_index: int,
+        image: Image.Image,
+        kind: DocumentKind,
+    ) -> dict[str, FieldCropMeta]:
+        crops_meta: dict[str, FieldCropMeta] = {}
+        template_map: dict[str, tuple[str, int]] = {
+            "TR-13A_P1": ("tr13a_0826", 0),
+            "TR-13A_P2": ("tr13a_0826", 1),
+            "TR-13A_P3": ("tr13a_0826", 2),
+            "TR-13B": ("tr13b_0417", 0),
+        }
+        if kind not in template_map:
+            return crops_meta
+
+        tpl_name, tpl_page = template_map[kind]
+        sliced = extract_template_crops(image, tpl_name, page_index=tpl_page)
+        for field_name, res in sliced.items():
+            rel_crop = f"cases/{case_id}/crops/{doc_id}_p{page_index}_{field_name}.png"
+            self._store.save_asset_bytes(rel_crop, res.png_bytes)
+            enh_url = ""
+            if res.enhanced_png_bytes:
+                rel_enh = f"cases/{case_id}/crops/{doc_id}_p{page_index}_{field_name}_red.png"
+                self._store.save_asset_bytes(rel_enh, res.enhanced_png_bytes)
+                enh_url = f"/api/assets/{rel_enh}"
+            crops_meta[field_name] = FieldCropMeta(
+                field=field_name,
+                document_id=doc_id,
+                page_index=page_index,
+                bbox=res.bbox,
+                crop_url=f"/api/assets/{rel_crop}",
+                enhanced_crop_url=enh_url,
+            )
+        return crops_meta
+
+    def _apply_extracted_to_stage_a(
+        self,
+        stage_a: StageAData,
+        kind: DocumentKind,
+        fields: dict[str, Any],
+        doc_id: str,
+    ) -> None:
+        if kind == "TR-13A_P1":
+            if fields.get("owner_name"):
+                stage_a.owner_name = fields["owner_name"]
+            if fields.get("owner_phone"):
+                stage_a.owner_phone = fields["owner_phone"]
+                stage_a.owner_phone_source = fields.get("owner_phone_source", "form")
+            if fields.get("ownership_type"):
+                stage_a.ownership_type = fields["ownership_type"]
+                stage_a.ownership_confidence = float(fields.get("ownership_confidence", 0.0))
+            if fields.get("form_revision"):
+                stage_a.form_revision = fields["form_revision"]
+            if isinstance(fields.get("owner_address"), dict):
+                stage_a.owner_address = AddressData.model_validate(fields["owner_address"])
+            for attr in (
+                "vin",
+                "year",
+                "make",
+                "model",
+                "vehicle_color",
+                "dealer_number",
+                "title_number",
+                "dln_state",
+                "applicant_dln",
+                "mi_dln",
+                "tr13a_repairs_explanation",
+                "failed_previous_inspection_date",
+            ):
+                if fields.get(attr):
+                    setattr(stage_a, attr, fields[attr])
+            if fields.get("has_dln") is not None:
+                stage_a.has_dln = bool(fields["has_dln"])
+            if fields.get("failed_previous_inspection") is not None:
+                stage_a.failed_previous_inspection = fields["failed_previous_inspection"]
+            if fields.get("title_state") and stage_a.title_state_inferred:
+                stage_a.title_state = fields["title_state"]
+                stage_a.title_state_inferred = bool(fields.get("title_state_inferred", True))
+
+        elif kind == "TR-13A_P2":
+            for row in fields.get("major_parts") or []:
+                if isinstance(row, dict) and any(str(v or "").strip() for v in row.values()):
+                    stage_a.tr13a_major_parts.append(MajorComponentPartRow.model_validate(row))
+
+        elif kind == "TR-13A_P3":
+            if fields.get("mechanic_page3_vin"):
+                stage_a.mechanic_page3_vin = fields["mechanic_page3_vin"]
+            if fields.get("tr13a_part4_repairs_inspected"):
+                stage_a.tr13a_part4_repairs_inspected = fields["tr13a_part4_repairs_inspected"]
+            for mech in fields.get("mechanics") or []:
+                if isinstance(mech, dict):
+                    stage_a.mechanics.append(MechanicCertification.model_validate(mech))
+            if stage_a.mechanics and not stage_a.mechanic_number:
+                stage_a.mechanic_number = stage_a.mechanics[0].certificate_number
+
+        elif kind == "Vehicle_Title":
+            if fields.get("vin") and not stage_a.vin:
+                stage_a.vin = fields["vin"]
+            if fields.get("title_number") and not stage_a.title_number:
+                stage_a.title_number = fields["title_number"]
+            if fields.get("title_state"):
+                stage_a.title_state = fields["title_state"]
+                stage_a.title_state_inferred = False
+            if fields.get("owner_name") and not stage_a.owner_name:
+                stage_a.owner_name = fields["owner_name"]
+
+        elif kind == "Receipt":
+            for item in fields.get("parts") or []:
+                if isinstance(item, dict):
+                    stage_a.receipt_parts.append(
+                        ReceiptPartItem(
+                            part_name=str(item.get("part_name", "")),
+                            seller=str(item.get("seller", "")),
+                            invoice_or_donor_vin=str(item.get("invoice_or_donor_vin", "")),
+                            source_document_id=doc_id,
+                        )
+                    )
+            if fields.get("owner_phone") and not stage_a.owner_phone:
+                stage_a.owner_phone = fields["owner_phone"]
+                stage_a.owner_phone_source = "margin"
+
+    def _build_stage_b_from_fields(self, fields: dict[str, Any]) -> StageBData:
+        addr_dict = fields.get("inspection_address") or {}
+        parts_raw = fields.get("parts_labeling_items") or []
+        parts_items = [
+            PartsLabelingItem.model_validate(item) for item in parts_raw if isinstance(item, dict)
+        ]
+        missing_checked = bool(fields.get("public_vin_plate_missing_checked", False))
+        return StageBData(
+            control_number=str(fields.get("control_number", "")),
+            records_inspection_duration_min=fields.get("records_inspection_duration_min"),
+            records_inspection_date=str(fields.get("records_inspection_date", "")),
+            dealer_number=str(fields.get("dealer_number", "")),
+            physical_inspection_duration_min=fields.get("physical_inspection_duration_min"),
+            physical_inspection_date=str(fields.get("physical_inspection_date", "")),
+            inspection_fee=str(fields.get("inspection_fee", "")),
+            lein_ncic_check_date=str(fields.get("lein_ncic_check_date", "")),
+            inspection_address=AddressData.model_validate(addr_dict)
+            if isinstance(addr_dict, dict) and addr_dict
+            else AddressData(state="MI", state_inferred=True),
+            applicant_full_name=str(fields.get("applicant_full_name", "")),
+            applicant_first_name=str(fields.get("applicant_first_name", "")),
+            applicant_middle_name=str(fields.get("applicant_middle_name", "")),
+            applicant_last_name=str(fields.get("applicant_last_name", "")),
+            has_dln=bool(fields.get("has_dln", True)),
+            dln_state=str(fields.get("dln_state", "MI") or "MI"),
+            dln_number=str(fields.get("dln_number", "")),
+            public_vin_plate_missing_checked=missing_checked,
+            missing_vin_plate_reason=str(fields.get("missing_vin_plate_reason", "")),
+            public_vin=str(fields.get("public_vin", "")),
+            engine_number=str(fields.get("engine_number", "")),
+            unibody_secondary_vin=str(fields.get("unibody_secondary_vin", "")),
+            frame_secondary_vin=str(fields.get("frame_secondary_vin", "")),
+            transmission_number=str(fields.get("transmission_number", "")),
+            federal_cert_label_vin=str(fields.get("federal_cert_label_vin", "")),
+            requires_parts_labeling=bool(fields.get("requires_parts_labeling", False)),
+            parts_labeling_items=parts_items,
+            comments=str(fields.get("comments", "")),
+            officer_badge_number=str(fields.get("officer_badge_number", "")),
+            vehicle_passed=fields.get("vehicle_passed"),
+            svi_number=str(fields.get("svi_number", "")),
+            police_complaint_number=str(fields.get("police_complaint_number", "")),
+            owner_name=str(fields.get("owner_name", "")),
+            title_number_and_state=str(fields.get("title_number_and_state", "")),
+        )
+
+    async def ingest_single_case(
+        self,
+        files: list[tuple[str, bytes]],
+        on_gpu_status: GpuStatusCallback | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> InspectionCase:
+        """Per-Case Drop (+ New Case): group all dropped files into one vehicle case."""
+        worker_online = await self.ensure_worker_ready(on_gpu_status)
+        case_id = f"case-{uuid.uuid4().hex[:8]}"
+
+        page_results: list[tuple[str, str, int, Image.Image, DocumentKind, dict[str, Any]]] = []
+        documents: list[DocumentArtifact] = []
+        total_files = max(1, len(files))
+
+        for file_idx, (filename, raw_bytes) in enumerate(files):
+            doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+            safe_name = Path(filename or "upload.pdf").name
+            self._store.save_asset_bytes(f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes)
+            pages = render_pdf_pages_rgb(raw_bytes, safe_name, dpi=self._dpi)
+            page_urls: list[str] = []
+            doc_kind: DocumentKind = "Unknown"
+
+            for pg_idx, img in enumerate(pages):
+                png_bytes = image_to_png_bytes(img)
+                rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
+                self._store.save_asset_bytes(rel_img, png_bytes)
+                page_urls.append(f"/api/assets/{rel_img}")
+
+                if worker_online:
+                    res = await self._worker.extract_page(png_bytes)
+                    kind: DocumentKind = res.get("kind", "Unknown")
+                    fields = res.get("fields") or {}
+                else:
+                    kind = _guess_kind_offline(safe_name, pg_idx, len(pages))
+                    fields = {}
+
+                if pg_idx == 0:
+                    doc_kind = kind
+                page_results.append((doc_id, safe_name, pg_idx, img, kind, fields))
+
+            documents.append(
+                DocumentArtifact(
+                    document_id=doc_id,
+                    filename=safe_name,
+                    kind=doc_kind,
+                    page_count=len(pages),
+                    page_image_urls=page_urls,
+                )
+            )
+            if on_progress:
+                await on_progress(case_id, f"Processed {safe_name}", (file_idx + 1) / total_files)
+
+        has_tr13b = any(k == "TR-13B" for _, _, _, _, k, _ in page_results)
+        has_tr13a = any(
+            k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, k, _ in page_results
+        )
+        stage = "stage_b" if (has_tr13b and not has_tr13a) else "stage_a"
+
+        crops: dict[str, FieldCropMeta] = {}
+        if stage == "stage_b":
+            merged_fields: dict[str, Any] = {}
+            for doc_id, _, pg_idx, img, kind, fields in page_results:
+                crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                if kind == "TR-13B":
+                    merged_fields.update(fields)
+            stage_b = self._build_stage_b_from_fields(merged_fields)
+            label = (
+                f"TR-13B #{stage_b.control_number}"
+                if stage_b.control_number
+                else f"TR-13B ({documents[0].filename})"
+            )
+            case = InspectionCase(
+                case_id=case_id,
+                stage="stage_b",
+                display_label=label,
+                documents=documents,
+                stage_b=stage_b,
+                crops=crops,
+                manual_fallback=not worker_online,
+            )
+        else:
+            stage_a = StageAData()
+            for doc_id, _, pg_idx, img, kind, fields in page_results:
+                crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+            stage_a = StageAData.model_validate(stage_a.model_dump())
+            label = (
+                f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
+                if stage_a.owner_name and stage_a.vin
+                else stage_a.owner_name
+                or (f"VIN ...{stage_a.vin[-6:]}" if stage_a.vin else documents[0].filename)
+            )
+            case = InspectionCase(
+                case_id=case_id,
+                stage="stage_a",
+                display_label=label,
+                documents=documents,
+                stage_a=stage_a,
+                crops=crops,
+                manual_fallback=not worker_online,
+            )
+
+        recompute_case_flags(case)
+        return self._store.upsert_case(case)
+
+    async def ingest_bulk_batch(
+        self,
+        files: list[tuple[str, bytes]],
+        on_gpu_status: GpuStatusCallback | None = None,
+    ) -> dict[str, Any]:
+        """Bulk Batch Drop: auto-group TR-13A + Title by VIN/Owner, isolate TR-13B & Receipts."""
+        worker_online = await self.ensure_worker_ready(on_gpu_status)
+
+        created_cases: list[InspectionCase] = []
+        created_receipts: list[UnassignedReceipt] = []
+
+        # Track Stage A cases created in this batch (and existing open Stage A cases) for grouping
+        stage_a_by_vin: dict[str, InspectionCase] = {}
+        stage_a_by_owner: dict[str, InspectionCase] = {}
+        for existing in self._store.cases.values():
+            if existing.stage == "stage_a" and existing.stage_a:
+                if existing.stage_a.vin:
+                    stage_a_by_vin[normalize_vin(existing.stage_a.vin).normalized] = existing
+                if existing.stage_a.owner_name:
+                    stage_a_by_owner[existing.stage_a.owner_name.strip().lower()] = existing
+
+        # First pass: classify & extract each uploaded PDF
+        parsed_docs: list[dict[str, Any]] = []
+        for filename, raw_bytes in files:
+            safe_name = Path(filename or "upload.pdf").name
+            pages = render_pdf_pages_rgb(raw_bytes, safe_name, dpi=self._dpi)
+            page_entries = []
+            for pg_idx, img in enumerate(pages):
+                png_bytes = image_to_png_bytes(img)
+                if worker_online:
+                    res = await self._worker.extract_page(png_bytes)
+                    kind: DocumentKind = res.get("kind", "Unknown")
+                    fields = res.get("fields") or {}
+                else:
+                    kind = _guess_kind_offline(safe_name, pg_idx, len(pages))
+                    fields = {}
+                page_entries.append((pg_idx, img, png_bytes, kind, fields))
+
+            primary_kind: DocumentKind = page_entries[0][3] if page_entries else "Unknown"
+            parsed_docs.append(
+                {
+                    "filename": safe_name,
+                    "raw_bytes": raw_bytes,
+                    "primary_kind": primary_kind,
+                    "pages": page_entries,
+                }
+            )
+
+        # Process TR-13A & TR-13B first so Vehicle Titles can merge onto their matching Stage A case
+        priority_order = {
+            "TR-13A_P1": 0,
+            "TR-13A_P2": 0,
+            "TR-13A_P3": 0,
+            "TR-13B": 1,
+            "Vehicle_Title": 2,
+            "Receipt": 3,
+        }
+        parsed_docs.sort(key=lambda d: priority_order.get(d["primary_kind"], 4))
+
+        for item in parsed_docs:
+            pk: DocumentKind = item["primary_kind"]
+            safe_name: str = item["filename"]
+            raw_bytes: bytes = item["raw_bytes"]
+            page_entries = item["pages"]
+
+            if pk == "TR-13B":
+                case_id = f"case-{uuid.uuid4().hex[:8]}"
+                doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+                self._store.save_asset_bytes(
+                    f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                )
+                page_urls: list[str] = []
+                crops: dict[str, FieldCropMeta] = {}
+                merged: dict[str, Any] = {}
+                for pg_idx, img, png_bytes, kind, fields in page_entries:
+                    rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
+                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    page_urls.append(f"/api/assets/{rel_img}")
+                    crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                    merged.update(fields)
+                stage_b = self._build_stage_b_from_fields(merged)
+                case = InspectionCase(
+                    case_id=case_id,
+                    stage="stage_b",
+                    display_label=(
+                        f"TR-13B #{stage_b.control_number}"
+                        if stage_b.control_number
+                        else f"TR-13B ({safe_name})"
+                    ),
+                    documents=[
+                        DocumentArtifact(
+                            document_id=doc_id,
+                            filename=safe_name,
+                            kind="TR-13B",
+                            page_count=len(page_entries),
+                            page_image_urls=page_urls,
+                        )
+                    ],
+                    stage_b=stage_b,
+                    crops=crops,
+                    manual_fallback=not worker_online,
+                )
+                recompute_case_flags(case)
+                self._store.upsert_case(case)
+                created_cases.append(case)
+
+            elif pk in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"}:
+                case_id = f"case-{uuid.uuid4().hex[:8]}"
+                doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+                self._store.save_asset_bytes(
+                    f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                )
+                page_urls = []
+                crops = {}
+                stage_a = StageAData()
+                for pg_idx, img, png_bytes, kind, fields in page_entries:
+                    rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
+                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    page_urls.append(f"/api/assets/{rel_img}")
+                    crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                    self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+                stage_a = StageAData.model_validate(stage_a.model_dump())
+                label = (
+                    f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
+                    if stage_a.owner_name and stage_a.vin
+                    else stage_a.owner_name or safe_name
+                )
+                case = InspectionCase(
+                    case_id=case_id,
+                    stage="stage_a",
+                    display_label=label,
+                    documents=[
+                        DocumentArtifact(
+                            document_id=doc_id,
+                            filename=safe_name,
+                            kind=pk,
+                            page_count=len(page_entries),
+                            page_image_urls=page_urls,
+                        )
+                    ],
+                    stage_a=stage_a,
+                    crops=crops,
+                    manual_fallback=not worker_online,
+                )
+                recompute_case_flags(case)
+                self._store.upsert_case(case)
+                created_cases.append(case)
+                if stage_a.vin:
+                    stage_a_by_vin[normalize_vin(stage_a.vin).normalized] = case
+                if stage_a.owner_name:
+                    stage_a_by_owner[stage_a.owner_name.strip().lower()] = case
+
+            elif pk == "Vehicle_Title":
+                title_fields = page_entries[0][4] if page_entries else {}
+                t_vin = normalize_vin(str(title_fields.get("vin", ""))).normalized
+                t_owner = str(title_fields.get("owner_name", "")).strip().lower()
+                target = stage_a_by_vin.get(t_vin) or stage_a_by_owner.get(t_owner)
+                if target is None:
+                    case_id = f"case-{uuid.uuid4().hex[:8]}"
+                    target = InspectionCase(
+                        case_id=case_id,
+                        stage="stage_a",
+                        display_label=title_fields.get("owner_name") or safe_name,
+                        stage_a=StageAData(),
+                        manual_fallback=not worker_online,
+                    )
+                    created_cases.append(target)
+                doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+                self._store.save_asset_bytes(
+                    f"cases/{target.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                )
+                page_urls = []
+                for pg_idx, _, png_bytes, kind, fields in page_entries:
+                    rel_img = f"cases/{target.case_id}/pages/{doc_id}_p{pg_idx}.png"
+                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    page_urls.append(f"/api/assets/{rel_img}")
+                    if target.stage_a:
+                        self._apply_extracted_to_stage_a(target.stage_a, kind, fields, doc_id)
+                target.documents.append(
+                    DocumentArtifact(
+                        document_id=doc_id,
+                        filename=safe_name,
+                        kind="Vehicle_Title",
+                        page_count=len(page_entries),
+                        page_image_urls=page_urls,
+                    )
+                )
+                recompute_case_flags(target)
+                self._store.upsert_case(target)
+
+            else:
+                # Receipts (and Unknown docs) route to the Unassigned Receipts tray
+                # because parts receipts typically carry DONOR vehicle VINs!
+                receipt_id = f"rcpt-{uuid.uuid4().hex[:8]}"
+                doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+                self._store.save_asset_bytes(
+                    f"receipts/{receipt_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                )
+                page_urls = []
+                extracted_parts: list[ReceiptPartItem] = []
+                donor_vins: list[str] = []
+                seller_hint = ""
+                for pg_idx, _, png_bytes, _, fields in page_entries:
+                    rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
+                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    page_urls.append(f"/api/assets/{rel_img}")
+                    if not seller_hint and fields.get("seller"):
+                        seller_hint = str(fields["seller"])
+                    donor_vins.extend(fields.get("donor_vins") or [])
+                    for part in fields.get("parts") or []:
+                        if isinstance(part, dict):
+                            extracted_parts.append(
+                                ReceiptPartItem(
+                                    part_name=str(part.get("part_name", "")),
+                                    seller=str(part.get("seller", "") or seller_hint),
+                                    invoice_or_donor_vin=str(
+                                        part.get("invoice_or_donor_vin", "")
+                                    ),
+                                    source_document_id=doc_id,
+                                )
+                            )
+                rec = UnassignedReceipt(
+                    receipt_id=receipt_id,
+                    document=DocumentArtifact(
+                        document_id=doc_id,
+                        filename=safe_name,
+                        kind="Receipt",
+                        page_count=len(page_entries),
+                        page_image_urls=page_urls,
+                    ),
+                    extracted_parts=extracted_parts,
+                    detected_donor_vins=donor_vins,
+                    seller_hint=seller_hint,
+                )
+                self._store.upsert_unassigned_receipt(rec)
+                created_receipts.append(rec)
+
+        return {
+            "cases": created_cases,
+            "unassigned_receipts": created_receipts,
+            "manual_fallback": not worker_online,
+        }
+
+    def assign_receipt_to_case(self, receipt_id: str, case_id: str) -> InspectionCase:
+        """Move an Unassigned Receipt onto a Stage A case for side-by-side eyeball matching."""
+        receipt = self._store.unassigned_receipts.get(receipt_id)
+        if receipt is None:
+            raise KeyError(f"Unassigned receipt not found: {receipt_id}")
+        case = self._store.cases.get(case_id)
+        if case is None:
+            raise KeyError(f"Case not found: {case_id}")
+        if case.stage != "stage_a" or case.stage_a is None:
+            raise ValueError("Receipts can only be assigned to Stage A (TR-13A) cases")
+
+        # Relocate rendered page PNGs into the case folder so wiping the receipt doesn't break URLs
+        new_urls: list[str] = []
+        for idx, old_url in enumerate(receipt.document.page_image_urls):
+            old_rel = old_url.removeprefix("/api/assets/")
+            old_path = self._store.resolve_asset_path(old_rel)
+            if old_path and old_path.exists():
+                new_rel = f"cases/{case_id}/pages/{receipt.document.document_id}_p{idx}.png"
+                self._store.save_asset_bytes(new_rel, old_path.read_bytes())
+                new_urls.append(f"/api/assets/{new_rel}")
+
+        moved_doc = receipt.document.model_copy(update={"page_image_urls": new_urls})
+        case.documents.append(moved_doc)
+        case.stage_a.receipt_parts.extend(receipt.extracted_parts)
+        recompute_case_flags(case)
+        self._store.upsert_case(case)
+        self._store.wipe_receipt(receipt_id)
+        return case

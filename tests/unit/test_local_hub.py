@@ -1,0 +1,305 @@
+"""Integration tests for Local Hub: 24h purge, multi-PDF grouping, WoL & WebSocket sync (#8-#10)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+from fastapi.testclient import TestClient
+
+from shared.schemas import DocumentKind, InspectionCase, OfficerProfile, StageAData
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+HUB_DIR = REPO_ROOT / "local-hub"
+
+
+def _load_hub_modules() -> tuple[Any, Any, Any]:
+    pkg_name = "local_hub_pkg"
+    if pkg_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            HUB_DIR / "app" / "__init__.py",
+            submodule_search_locations=[str(HUB_DIR / "app")],
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+
+    store_mod = importlib.import_module(f"{pkg_name}.store")
+    wol_mod = importlib.import_module(f"{pkg_name}.wol")
+    main_mod = importlib.import_module(f"{pkg_name}.main")
+    return store_mod, wol_mod, main_mod
+
+
+def _make_pdf_bytes(text: str, page_count: int = 1) -> bytes:
+    doc = pymupdf.open()
+    for i in range(page_count):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((72, 72), f"{text} - Page {i + 1}")
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+class FakeWorkerClient:
+    def __init__(self, responses: list[dict[str, Any]], online_after_calls: int = 0) -> None:
+        self._responses = list(responses)
+        self._online_after = online_after_calls
+        self.health_checks = 0
+
+    async def check_health(self) -> bool:
+        self.health_checks += 1
+        return self.health_checks > self._online_after
+
+    async def extract_page(
+        self, png_bytes: bytes, kind_hint: DocumentKind | None = None
+    ) -> dict[str, Any]:
+        if not self._responses:
+            return {"kind": "Unknown", "fields": {}}
+        return self._responses.pop(0)
+
+
+def test_ephemeral_store_wipe_end_shift_and_24h_auto_purge(tmp_path: Path) -> None:
+    store_mod, _, _ = _load_hub_modules()
+    store = store_mod.EphemeralSessionStore(data_dir=tmp_path)
+
+    # Save persistent OfficerProfile in config/
+    store.save_officer_profile(
+        OfficerProfile(
+            agency="Lansing PD",
+            rank="Officer",
+            police_complaint_number="CMP-01",
+            badge_number="412",
+        )
+    )
+
+    # Create a stale case (30 hours old) and a fresh case (1 hour old)
+    stale_time = datetime.now(UTC) - timedelta(hours=30)
+    stale_case = InspectionCase(
+        case_id="case-old",
+        stage="stage_a",
+        stage_a=StageAData(owner_name="Old Owner"),
+    )
+    store.upsert_case(stale_case)
+    store.save_asset_bytes("cases/case-old/pages/p0.png", b"pngdata")
+    store.cases["case-old"].updated_at = stale_time
+    store.persist_session_state()
+
+    fresh_case = InspectionCase(
+        case_id="case-fresh",
+        stage="stage_a",
+        stage_a=StageAData(owner_name="Fresh Owner"),
+    )
+    store.upsert_case(fresh_case)
+    store.save_asset_bytes("cases/case-fresh/pages/p0.png", b"pngdata")
+
+    # 24h sweeper removes only stale case
+    stats = store.purge_stale_items(max_age_hours=24)
+    assert stats["purged_cases"] == 1
+    assert "case-old" not in store.cases
+    assert not (store.session_dir / "cases" / "case-old").exists()
+    assert "case-fresh" in store.cases
+
+    # End Shift & Purge All wipes everything in session/ while preserving OfficerProfile
+    store.purge_all_session()
+    assert store.cases == {}
+    assert list(store.session_dir.iterdir()) == []
+    assert store.load_officer_profile().badge_number == "412"
+
+
+def test_wol_packet_and_waking_retry_plus_offline_fallback(tmp_path: Path) -> None:
+    _, wol_mod, main_mod = _load_hub_modules()
+
+    pkt = wol_mod.build_wol_magic_packet("AA:BB:CC:DD:EE:FF")
+    assert len(pkt) == 102
+    assert pkt[:6] == b"\xff" * 6
+
+    wol_calls: list[tuple[str, str]] = []
+
+    def fake_wol(mac: str, bcast: str) -> bytes:
+        wol_calls.append((mac, bcast))
+        return pkt
+
+    # Worker fails first probe, wakes up on 2nd probe after WoL magic packet!
+    waking_worker = FakeWorkerClient(
+        responses=[
+            {
+                "kind": "TR-13B",
+                "fields": {
+                    "control_number": "540888",
+                    "public_vin": "1HGCM82633A004352",
+                    "public_vin_plate_missing_checked": False,
+                    "records_inspection_date": "2026-12-10",
+                },
+            }
+        ],
+        online_after_calls=1,
+    )
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "wol_test",
+        worker_client=waking_worker,
+        wol_sender=fake_wol,
+        wol_wait_seconds=1.0,
+        wol_poll_interval=0.01,
+        render_dpi=72,
+    )
+    client = TestClient(app)
+    cfg = client.get("/api/config/hub").json()
+    cfg["worker_mac_address"] = "AA:BB:CC:DD:EE:FF"
+    client.put("/api/config/hub", json=cfg)
+
+    pdf = _make_pdf_bytes("TR-13B", page_count=1)
+    resp = client.post(
+        "/api/cases/upload",
+        files=[("files", ("tr13b_scan.pdf", pdf, "application/pdf"))],
+    )
+    assert resp.status_code == 200
+    assert len(wol_calls) >= 1
+    case = resp.json()
+    assert case["stage"] == "stage_b"
+    assert case["stage_b"]["control_number"] == "540888"
+    assert case["crops"]["control_number"]["enhanced_crop_url"].endswith("_red.png")
+
+    # Offline fallback when worker is permanently powered off
+    offline_worker = FakeWorkerClient(responses=[], online_after_calls=999)
+    app_off = main_mod.create_hub_app(
+        data_dir=tmp_path / "offline_test",
+        worker_client=offline_worker,
+        wol_wait_seconds=0.02,
+        wol_poll_interval=0.01,
+        render_dpi=72,
+    )
+    client_off = TestClient(app_off)
+    resp_off = client_off.post(
+        "/api/cases/upload",
+        files=[("files", ("TR-13A_scan.pdf", _make_pdf_bytes("TR-13A", 3), "application/pdf"))],
+    )
+    assert resp_off.status_code == 200
+    off_case = resp_off.json()
+    assert off_case["manual_fallback"] is True
+    assert off_case["status"] == "manual_fallback"
+    assert len(off_case["documents"][0]["page_image_urls"]) == 3
+    assert "vin" in off_case["crops"]
+
+
+def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Path) -> None:
+    _, _, main_mod = _load_hub_modules()
+    worker = FakeWorkerClient(
+        responses=[
+            # TR-13A (1 page for fast test)
+            {
+                "kind": "TR-13A_P1",
+                "fields": {
+                    "owner_name": "Acme Auto LLC",
+                    "ownership_type": "Business",
+                    "vin": "1HGCM82633A004352",
+                    "title_number": "MI-778899",
+                    "title_state": "MI",
+                    "title_state_inferred": True,
+                    "has_dln": True,
+                    "dln_state": "MI",
+                    "applicant_dln": "S123456789012",
+                    "tr13a_repairs_explanation": "Replaced hood",
+                },
+            },
+            # Matching Vehicle Title PDF (same VIN -> merges onto Stage A case & confirms OH state!)
+            {
+                "kind": "Vehicle_Title",
+                "fields": {
+                    "vin": "1HGCM82633A004352",
+                    "title_number": "OH-112233",
+                    "title_state": "OH",
+                    "title_state_inferred": False,
+                },
+            },
+            # Parts Receipt (donor VIN -> routes to Unassigned Receipts tray!)
+            {
+                "kind": "Receipt",
+                "fields": {
+                    "seller": "LKQ Salvage",
+                    "donor_vins": ["1FAFP40481F192837"],
+                    "parts": [{"part_name": "Hood Assembly", "seller": "LKQ Salvage"}],
+                },
+            },
+        ]
+    )
+
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "sync_test",
+        worker_client=worker,
+        render_dpi=72,
+    )
+    client = TestClient(app)
+
+    # Untrusted external web Origin MUST be rejected with 403!
+    evil = client.get("/api/state", headers={"Origin": "https://evil-site.example"})
+    assert evil.status_code == 403
+
+    # Connect two concurrent WebSocket clients (simulating Desktop App + Browser Extension)
+    with client.websocket_connect("/ws") as ws_desktop, client.websocket_connect("/ws") as ws_ext:
+        snap1 = ws_desktop.receive_json()
+        snap2 = ws_ext.receive_json()
+        assert snap1["type"] == "state_snapshot"
+        assert snap2["type"] == "state_snapshot"
+
+        # Upload bulk batch of 3 separate PDFs
+        resp = client.post(
+            "/api/batch/upload",
+            files=[
+                ("files", ("tr13a.pdf", _make_pdf_bytes("A"), "application/pdf")),
+                ("files", ("title.pdf", _make_pdf_bytes("T"), "application/pdf")),
+                ("files", ("receipt.pdf", _make_pdf_bytes("R"), "application/pdf")),
+            ],
+        )
+        assert resp.status_code == 200
+        batch = resp.json()
+        assert len(batch["cases"]) == 1
+        assert len(batch["unassigned_receipts"]) == 1
+        case_id = batch["cases"][0]["case_id"]
+        receipt_id = batch["unassigned_receipts"][0]["receipt_id"]
+        # Vehicle Title merged cleanly onto the Stage A case and confirmed title_state="OH"
+        assert batch["cases"][0]["stage_a"]["title_state"] == "OH"
+        assert batch["cases"][0]["stage_a"]["title_state_inferred"] is False
+
+        # Both WS clients receive gpu_status_changed then queue_updated in real time
+        assert ws_desktop.receive_json()["type"] == "gpu_status_changed"
+        assert ws_ext.receive_json()["type"] == "gpu_status_changed"
+        ev_d = ws_desktop.receive_json()
+        ev_e = ws_ext.receive_json()
+        assert ev_d["type"] == "queue_updated"
+        assert ev_e["type"] == "queue_updated"
+        # Drain unassigned_receipts_updated
+        assert ws_desktop.receive_json()["type"] == "unassigned_receipts_updated"
+        assert ws_ext.receive_json()["type"] == "unassigned_receipts_updated"
+
+        # Assign receipt to Stage A case
+        assign = client.post(
+            f"/api/cases/{case_id}/assign-receipt", json={"receipt_id": receipt_id}
+        )
+        assert assign.status_code == 200
+        assert len(assign.json()["stage_a"]["receipt_parts"]) == 1
+        assert ws_desktop.receive_json()["type"] == "case_updated"
+        assert ws_ext.receive_json()["type"] == "case_updated"
+        assert ws_desktop.receive_json()["type"] == "unassigned_receipts_updated"
+        assert ws_ext.receive_json()["type"] == "unassigned_receipts_updated"
+
+        # Inline edit phone quick-paste syncs to both clients
+        patch = client.patch(
+            f"/api/cases/{case_id}",
+            json={"stage_a": {"owner_phone": "5175559988", "owner_phone_source": "manual"}},
+        )
+        assert patch.status_code == 200
+        assert patch.json()["stage_a"]["owner_phone"] == "(517) 555-9988"
+        assert ws_desktop.receive_json()["type"] == "case_updated"
+        assert ws_ext.receive_json()["type"] == "case_updated"
+
+        # End Shift Purge syncs session_purged to both clients
+        purge = client.post("/api/session/purge")
+        assert purge.status_code == 200
+        assert ws_desktop.receive_json()["type"] == "session_purged"
+        assert ws_ext.receive_json()["type"] == "session_purged"
