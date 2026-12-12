@@ -16,6 +16,7 @@ from shared.crops import (
 )
 from shared.dates import parse_us_date
 from shared.parsers import (
+    US_STATE_CODES,
     classify_ownership,
     format_us_phone,
     parse_address,
@@ -212,6 +213,9 @@ class PageExtractor:
             applicant_dln = split.dln_number
 
         ownership = classify_ownership(owner_name)
+        name_parts = (
+            split_person_name(owner_name) if ownership.ownership_type == "Individual" else None
+        )
         addr = parse_address(
             street_raw=str(raw.get("street", "") or ""),
             city_raw=str(raw.get("city", "") or ""),
@@ -234,10 +238,19 @@ class PageExtractor:
         if phone_src not in {"form", "margin", "manual", "missing"}:
             phone_src = "form" if phone_fmt else "missing"
 
+        title_number = str(raw.get("title_number", "") or "").strip()
         title_state_raw = str(raw.get("title_state", "") or "").strip().upper()
+        if not title_state_raw and title_number:
+            m_st = re.match(r"^([A-Z]{2})[\s\-:#]+([A-Z0-9-]+)$", title_number.upper())
+            if m_st and m_st.group(1) in US_STATE_CODES:
+                title_state_raw = m_st.group(1)
+
         return {
             "form_revision": str(raw.get("form_revision", "08/26") or "08/26"),
             "owner_name": owner_name,
+            "owner_first_name": name_parts.first_name if name_parts else "",
+            "owner_middle_name": name_parts.middle_name if name_parts else "",
+            "owner_last_name": name_parts.last_name if name_parts else "",
             "owner_phone": phone_fmt,
             "owner_phone_source": phone_src,
             "ownership_type": ownership.ownership_type,
@@ -249,7 +262,7 @@ class PageExtractor:
             "model": str(raw.get("model", "") or "").strip(),
             "vehicle_color": str(raw.get("vehicle_color", "") or "").strip(),
             "dealer_number": str(raw.get("dealer_number", "") or "").strip(),
-            "title_number": str(raw.get("title_number", "") or "").strip(),
+            "title_number": title_number,
             "title_state": title_state_raw or "MI",
             "title_state_inferred": not bool(title_state_raw),
             "has_dln": has_dln,
@@ -261,6 +274,7 @@ class PageExtractor:
                 raw.get("failed_previous_inspection_date", "") or ""
             ).strip(),
             "tr13a_repairs_explanation": str(raw.get("repairs_explanation", "") or "").strip(),
+            "bboxes": raw.get("bboxes") if isinstance(raw.get("bboxes"), dict) else {},
         }
 
     async def _postprocess_tr13a_p3(

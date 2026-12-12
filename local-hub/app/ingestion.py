@@ -13,7 +13,7 @@ import httpx
 import pymupdf
 from PIL import Image
 
-from shared.crops import extract_template_crops, image_to_png_bytes
+from shared.crops import extract_dynamic_crops, extract_template_crops, image_to_png_bytes
 from shared.dates import parse_us_date
 from shared.schemas import (
     AddressData,
@@ -143,18 +143,7 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
                 flags.append(
                     ValidationFlag(field="vin", severity="error", message=mismatch)
                 )
-        if a.title_state_inferred and a.title_number:
-            flags.append(
-                ValidationFlag(
-                    field="title_state",
-                    severity="warning",
-                    message=(
-                        f"Title State defaulted to {a.title_state} "
-                        "(no Vehicle Title PDF attached)"
-                    ),
-                )
-            )
-        # Note: owner_phone intentionally stays unflagged when blank on TR-13A Rev. 08/26!
+        # Title State (#25) and blank Owner Phone (Rev. 08/26) intentionally stay unflagged.
 
     elif case.stage == "stage_b" and case.stage_b is not None:
         b = case.stage_b
@@ -322,6 +311,42 @@ class IngestionPipeline:
             )
         return crops_meta
 
+    def _save_dynamic_crops(
+        self,
+        case_id: str,
+        doc_id: str,
+        page_index: int,
+        image: Image.Image,
+        raw_bboxes: dict[str, Any],
+    ) -> dict[str, FieldCropMeta]:
+        parsed_bboxes: dict[str, tuple[float, float, float, float]] = {}
+        for field_name, coords in (raw_bboxes or {}).items():
+            if isinstance(coords, (list, tuple)) and len(coords) == 4:
+                try:
+                    parsed_bboxes[field_name] = (
+                        float(coords[0]),
+                        float(coords[1]),
+                        float(coords[2]),
+                        float(coords[3]),
+                    )
+                except (TypeError, ValueError):
+                    continue
+        if not parsed_bboxes:
+            return {}
+        sliced = extract_dynamic_crops(image, parsed_bboxes)
+        crops_meta: dict[str, FieldCropMeta] = {}
+        for field_name, res in sliced.items():
+            rel_crop = f"cases/{case_id}/crops/{doc_id}_p{page_index}_dyn_{field_name}.png"
+            self._store.save_asset_bytes(rel_crop, res.png_bytes)
+            crops_meta[field_name] = FieldCropMeta(
+                field=field_name,
+                document_id=doc_id,
+                page_index=page_index,
+                bbox=res.bbox,
+                crop_url=f"/api/assets/{rel_crop}",
+            )
+        return crops_meta
+
     def _apply_extracted_to_stage_a(
         self,
         stage_a: StageAData,
@@ -332,6 +357,9 @@ class IngestionPipeline:
         if kind == "TR-13A_P1":
             if fields.get("owner_name"):
                 stage_a.owner_name = fields["owner_name"]
+            for name_attr in ("owner_first_name", "owner_middle_name", "owner_last_name"):
+                if fields.get(name_attr):
+                    setattr(stage_a, name_attr, fields[name_attr])
             if fields.get("owner_phone"):
                 stage_a.owner_phone = fields["owner_phone"]
                 stage_a.owner_phone_source = fields.get("owner_phone_source", "form")
@@ -476,6 +504,13 @@ class IngestionPipeline:
             doc_kind: DocumentKind = "Unknown"
 
             for pg_idx, img in enumerate(pages):
+                if on_progress:
+                    frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
+                    await on_progress(
+                        case_id,
+                        f"Extracting {safe_name} (page {pg_idx + 1} of {len(pages)})...",
+                        frac,
+                    )
                 png_bytes = image_to_png_bytes(img)
                 rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                 self._store.save_asset_bytes(rel_img, png_bytes)
@@ -537,7 +572,28 @@ class IngestionPipeline:
             stage_a = StageAData()
             for doc_id, _, pg_idx, img, kind, fields in page_results:
                 crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
+                    dyn_crops = self._save_dynamic_crops(
+                        case_id, doc_id, pg_idx, img, fields["bboxes"]
+                    )
+                    if kind == "Vehicle_Title":
+                        # Title PDF bounding boxes take priority for title_state
+                        if "title_state" in dyn_crops:
+                            crops["title_state"] = dyn_crops["title_state"]
+                        for k, meta in dyn_crops.items():
+                            crops.setdefault(k, meta)
+                    elif kind == "TR-13A_P1" and fields.get("form_revision") == "old":
+                        crops.update(dyn_crops)
                 self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+                if (
+                    kind == "TR-13A_P1"
+                    and not fields.get("title_state_inferred", True)
+                    and "title_state" not in crops
+                    and "title_number" in crops
+                ):
+                    crops["title_state"] = crops["title_number"].model_copy(
+                        update={"field": "title_state"}
+                    )
             stage_a = StageAData.model_validate(stage_a.model_dump())
             label = (
                 f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
@@ -562,6 +618,7 @@ class IngestionPipeline:
         self,
         files: list[tuple[str, bytes]],
         on_gpu_status: GpuStatusCallback | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Bulk Batch Drop: auto-group TR-13A + Title by VIN/Owner, isolate TR-13B & Receipts."""
         worker_online = await self.ensure_worker_ready(on_gpu_status)
@@ -581,11 +638,19 @@ class IngestionPipeline:
 
         # First pass: classify & extract each uploaded PDF
         parsed_docs: list[dict[str, Any]] = []
-        for filename, raw_bytes in files:
+        total_files = max(1, len(files))
+        for file_idx, (filename, raw_bytes) in enumerate(files):
             safe_name = Path(filename or "upload.pdf").name
             pages = render_pdf_pages_rgb(raw_bytes, safe_name, dpi=self._dpi)
             page_entries = []
             for pg_idx, img in enumerate(pages):
+                if on_progress:
+                    frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
+                    await on_progress(
+                        "batch",
+                        f"Extracting {safe_name} (page {pg_idx + 1} of {len(pages)})...",
+                        frac,
+                    )
                 png_bytes = image_to_png_bytes(img)
                 if worker_online:
                     res = await self._worker.extract_page(png_bytes)
@@ -678,7 +743,25 @@ class IngestionPipeline:
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
                     crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                    if (
+                        kind == "TR-13A_P1"
+                        and fields.get("form_revision") == "old"
+                        and isinstance(fields.get("bboxes"), dict)
+                        and fields["bboxes"]
+                    ):
+                        crops.update(
+                            self._save_dynamic_crops(case_id, doc_id, pg_idx, img, fields["bboxes"])
+                        )
                     self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+                    if (
+                        kind == "TR-13A_P1"
+                        and not fields.get("title_state_inferred", True)
+                        and "title_state" not in crops
+                        and "title_number" in crops
+                    ):
+                        crops["title_state"] = crops["title_number"].model_copy(
+                            update={"field": "title_state"}
+                        )
                 stage_a = StageAData.model_validate(stage_a.model_dump())
                 label = (
                     f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
@@ -730,10 +813,18 @@ class IngestionPipeline:
                     f"cases/{target.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls = []
-                for pg_idx, _, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, png_bytes, kind, fields in page_entries:
                     rel_img = f"cases/{target.case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
+                    if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
+                        dyn_crops = self._save_dynamic_crops(
+                            target.case_id, doc_id, pg_idx, img, fields["bboxes"]
+                        )
+                        if "title_state" in dyn_crops:
+                            target.crops["title_state"] = dyn_crops["title_state"]
+                        for k, meta in dyn_crops.items():
+                            target.crops.setdefault(k, meta)
                     if target.stage_a:
                         self._apply_extracted_to_stage_a(target.stage_a, kind, fields, doc_id)
                 target.documents.append(

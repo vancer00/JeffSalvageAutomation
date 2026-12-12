@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { fetchPortalPayload, savePortalMappings } from "../api";
 import type { DateFormat, FieldMappingRecipe, InspectionCase, PortalMappings } from "../types";
 
@@ -10,7 +10,14 @@ interface SidePanelBridgeProps {
 }
 
 const STAGE_A_FIELDS: Record<string, string[]> = {
-  A1: ["owner_name", "owner_phone", "ownership_type"],
+  A1: [
+    "ownership_type",
+    "owner_first_name",
+    "owner_middle_name",
+    "owner_last_name",
+    "owner_name",
+    "owner_phone"
+  ],
   A2: ["officer_agency", "officer_rank", "police_complaint_number"],
   A3: ["street", "city", "state", "zip_code", "unit_type", "unit_number", "address_line_2"],
   A4: [
@@ -91,27 +98,95 @@ declare global {
         query: (q: { active: boolean; currentWindow: boolean }) => Promise<Array<{ id?: number; url?: string }>>;
         sendMessage: (tabId: number, message: unknown) => Promise<unknown>;
       };
+      scripting?: {
+        executeScript: (opts: {
+          target: { tabId: number; allFrames?: boolean };
+          files: string[];
+        }) => Promise<unknown>;
+      };
+      permissions?: {
+        request: (perms: { origins: string[] }) => Promise<boolean>;
+      };
       runtime?: {
         onMessage?: {
-          addListener: (cb: (msg: Record<string, unknown>) => void) => void;
-          removeListener: (cb: (msg: Record<string, unknown>) => void) => void;
+          addListener: (cb: (msg: Record<string, unknown>) => boolean | void) => void;
+          removeListener: (cb: (msg: Record<string, unknown>) => boolean | void) => void;
         };
       };
     };
   }
 }
 
-async function sendToActiveTab(message: unknown): Promise<Record<string, unknown> | null> {
-  if (!window.chrome?.tabs) return null;
-  const tabs = await window.chrome.tabs.query({ active: true, currentWindow: true });
-  const tabId = tabs[0]?.id;
-  if (tabId === undefined) return null;
-  try {
-    const resp = await window.chrome.tabs.sendMessage(tabId, message);
-    return (resp as Record<string, unknown>) ?? null;
-  } catch {
-    return null;
+interface TabSendResult {
+  ok: boolean;
+  data: Record<string, unknown> | null;
+  error?: string;
+}
+
+async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = false): Promise<TabSendResult> {
+  if (!window.chrome?.tabs) {
+    return { ok: false, data: null, error: "Chrome/Edge extension API unavailable." };
   }
+  const tabs = await window.chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs[0];
+  if (tab?.id === undefined) {
+    return { ok: false, data: null, error: "No active browser tab found." };
+  }
+
+  // First try sending directly to the already-injected content script
+  try {
+    const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<string, unknown>;
+    return { ok: true, data: resp ?? null };
+  } catch {
+    // Content script isn't loaded on this tab yet (e.g., tab was open before reload or different origin)
+  }
+
+  // Try injecting content.js dynamically across all frames without refreshing the user's session!
+  if (window.chrome.scripting) {
+    try {
+      await window.chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ["src/content.js"]
+      });
+    } catch {
+      // Request optional host permission for this exact origin if triggered from a user click
+      if (allowRequestPerm && tab.url && window.chrome.permissions) {
+        try {
+          const originPattern = `${new URL(tab.url).origin}/*`;
+          const granted = await window.chrome.permissions.request({ origins: [originPattern] });
+          if (granted) {
+            await window.chrome.scripting.executeScript({
+              target: { tabId: tab.id, allFrames: true },
+              files: ["src/content.js"]
+            });
+          }
+        } catch {
+          // Fall through to actionable error message
+        }
+      }
+    }
+
+    // Retry sending the message after injection
+    try {
+      const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<
+        string,
+        unknown
+      >;
+      return { ok: true, data: resp ?? null };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        error: `Could not attach to this tab (${tab.url ? new URL(tab.url).hostname : "unknown"}). Click "Connect Portal Tab" or refresh the State portal tab once. (${String(err)})`
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    data: null,
+    error: "Portal script not connected. Refresh the State portal tab once and retry."
+  };
 }
 
 export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
@@ -120,139 +195,222 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   onDetectedPageChange,
   onMappingsUpdated
 }) => {
+  const [tabConnected, setTabConnected] = useState<boolean>(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [autoFillOnLoad, setAutoFillOnLoad] = useState<boolean>(false);
   const [mappingMode, setMappingMode] = useState<boolean>(false);
   const [mapPageId, setMapPageId] = useState<string>("A1");
   const [pickingField, setPickingField] = useState<string | null>(null);
+  const [pickingAnchor, setPickingAnchor] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>("");
+  const [statusIsError, setStatusIsError] = useState<boolean>(false);
 
   const isExtensionEnv = Boolean(window.chrome?.tabs);
+
+  const handleFillPage = useCallback(
+    async (targetPageId?: string, isAuto = false) => {
+      if (!activeCase) {
+        setStatusIsError(false);
+        setStatusMsg("Select a vehicle case first.");
+        return;
+      }
+      const pageId = targetPageId || detectedPage || (activeCase.stage === "stage_a" ? "A1" : "B1");
+      const pageMap = portalMappings.pages[pageId];
+      if (!pageMap || Object.keys(pageMap.fields).length === 0) {
+        setStatusIsError(true);
+        setStatusMsg(`No fields mapped for ${pageId} yet — open Map Fields.`);
+        return;
+      }
+
+      const payload = await fetchPortalPayload(activeCase.case_id);
+      const pageValues = payload.pages[pageId] ?? {};
+      const unresolvedFlags = payload.flags.filter(
+        (f) => !f.resolved && (f.severity === "error" || f.severity === "warning")
+      );
+      const mappedFieldNames = new Set(Object.keys(pageMap.fields));
+      const pageHasFlags = unresolvedFlags.some((f) => mappedFieldNames.has(f.field));
+
+      if (isAuto && pageHasFlags) {
+        setStatusIsError(true);
+        setStatusMsg(`Auto-fill paused on ${pageId}: review amber/red flags first.`);
+        return;
+      }
+
+      const res = await ensureAndSendToActiveTab(
+        {
+          type: "FILL_WIZARD_PAGE",
+          pageId,
+          mapping: pageMap,
+          values: pageValues
+        },
+        !isAuto
+      );
+      if (res.ok && res.data?.ok) {
+        setTabConnected(true);
+        setStatusIsError(false);
+        setStatusMsg(
+          `Filled ${res.data.filledCount ?? 0} field(s) on ${pageId}. Review & click Next yourself.`
+        );
+      } else {
+        setTabConnected(false);
+        setStatusIsError(true);
+        setStatusMsg(String(res.data?.error || res.error || "Open the State portal tab to fill."));
+      }
+    },
+    [activeCase, detectedPage, portalMappings]
+  );
+
+  const connectPortalTab = async () => {
+    const ping = await ensureAndSendToActiveTab(
+      { type: "SYNC_MAPPINGS", mappings: portalMappings },
+      true
+    );
+    if (ping.ok) {
+      setTabConnected(true);
+      setStatusIsError(false);
+      if (ping.data?.pageId) {
+        setDetectedPage(String(ping.data.pageId));
+        onDetectedPageChange(String(ping.data.pageId));
+      }
+      setStatusMsg("Connected to State portal tab!");
+    } else {
+      setTabConnected(false);
+      setStatusIsError(true);
+      setStatusMsg(ping.error || "Could not connect to active tab.");
+    }
+  };
 
   useEffect(() => {
     if (!isExtensionEnv) return;
 
-    const handleRuntimeMsg = async (msg: Record<string, unknown>) => {
-      if (msg.type === "WIZARD_PAGE_DETECTED") {
-        const pageId = String(msg.pageId || "");
-        setDetectedPage(pageId);
-        if (pageId) {
-          onDetectedPageChange(pageId);
-          if (autoFillOnLoad && activeCase) {
-            await handleFillPage(pageId, true);
+    // Synchronous listener wrapper so MV3 message channel never breaks on a returned Promise
+    const onMessage = (msg: Record<string, unknown>): boolean => {
+      void (async () => {
+        if (msg.type === "WIZARD_PAGE_DETECTED") {
+          setTabConnected(true);
+          const pageId = String(msg.pageId || "");
+          setDetectedPage(pageId);
+          if (pageId) {
+            onDetectedPageChange(pageId);
+            if (autoFillOnLoad && activeCase) {
+              await handleFillPage(pageId, true);
+            }
           }
-        }
-      } else if (msg.type === "FIELD_PICKED") {
-        const field = String(msg.field || "");
-        const recipe = msg.recipe as FieldMappingRecipe;
-        const pageOrigin = String(msg.origin || portalMappings.origin || "");
-        const existingPage = portalMappings.pages[mapPageId] ?? {
-          pageId: mapPageId,
-          anchorText: String(msg.headingHint || ""),
-          fields: {}
-        };
-        const nextMappings: PortalMappings = {
-          origin: pageOrigin,
-          pages: {
-            ...portalMappings.pages,
-            [mapPageId]: {
-              ...existingPage,
-              fields: {
-                ...existingPage.fields,
-                [field]: {
-                  ...recipe,
-                  field,
-                  ...(DATE_FIELDS.has(field) ? { dateFormat: "DD-MM-YYYY" as DateFormat } : {})
+        } else if (msg.type === "FIELD_PICKED") {
+          const field = String(msg.field || "");
+          const recipe = msg.recipe as FieldMappingRecipe;
+          const pageOrigin = String(msg.origin || portalMappings.origin || "");
+          const existingPage = portalMappings.pages[mapPageId] ?? {
+            pageId: mapPageId,
+            anchorText: String(msg.headingHint || ""),
+            fields: {}
+          };
+          const nextMappings: PortalMappings = {
+            origin: pageOrigin,
+            pages: {
+              ...portalMappings.pages,
+              [mapPageId]: {
+                ...existingPage,
+                fields: {
+                  ...existingPage.fields,
+                  [field]: {
+                    ...recipe,
+                    field,
+                    ...(DATE_FIELDS.has(field) ? { dateFormat: "DD-MM-YYYY" as DateFormat } : {})
+                  }
                 }
               }
             }
-          }
-        };
-        const saved = await savePortalMappings(nextMappings);
-        onMappingsUpdated(saved);
-        setPickingField(null);
-        setStatusMsg(`Mapped ${mapPageId}.${field}`);
-      } else if (msg.type === "ANCHOR_PICKED") {
-        const anchorText = String(msg.anchorText || "");
-        const existingPage = portalMappings.pages[mapPageId] ?? {
-          pageId: mapPageId,
-          fields: {}
-        };
-        const nextMappings: PortalMappings = {
-          ...portalMappings,
-          origin: String(msg.origin || portalMappings.origin || ""),
-          pages: {
-            ...portalMappings.pages,
-            [mapPageId]: { ...existingPage, anchorText }
-          }
-        };
-        const saved = await savePortalMappings(nextMappings);
-        onMappingsUpdated(saved);
-        setStatusMsg(`Saved page anchor for ${mapPageId}`);
-      }
+          };
+          const saved = await savePortalMappings(nextMappings);
+          onMappingsUpdated(saved);
+          setPickingField(null);
+          void ensureAndSendToActiveTab({ type: "CANCEL_PICK" }, false);
+          setStatusIsError(false);
+          setStatusMsg(`Saved mapping: ${mapPageId}.${field}`);
+        } else if (msg.type === "ANCHOR_PICKED") {
+          const anchorText = String(msg.anchorText || "");
+          const existingPage = portalMappings.pages[mapPageId] ?? {
+            pageId: mapPageId,
+            fields: {}
+          };
+          const nextMappings: PortalMappings = {
+            ...portalMappings,
+            origin: String(msg.origin || portalMappings.origin || ""),
+            pages: {
+              ...portalMappings.pages,
+              [mapPageId]: { ...existingPage, anchorText }
+            }
+          };
+          const saved = await savePortalMappings(nextMappings);
+          onMappingsUpdated(saved);
+          setPickingAnchor(false);
+          void ensureAndSendToActiveTab({ type: "CANCEL_PICK" }, false);
+          setStatusIsError(false);
+          setStatusMsg(`Saved page anchor for ${mapPageId}: "${anchorText.slice(0, 40)}"`);
+        }
+      })();
+      return false;
     };
 
-    window.chrome?.runtime?.onMessage?.addListener(handleRuntimeMsg);
-    // Sync mappings to content script for auto-detection
-    void sendToActiveTab({ type: "SYNC_MAPPINGS", mappings: portalMappings }).then((res) => {
-      if (res?.pageId) {
-        setDetectedPage(String(res.pageId));
-        onDetectedPageChange(String(res.pageId));
+    window.chrome?.runtime?.onMessage?.addListener(onMessage);
+
+    void ensureAndSendToActiveTab({ type: "SYNC_MAPPINGS", mappings: portalMappings }, false).then(
+      (res) => {
+        setTabConnected(res.ok);
+        if (res.ok && res.data?.pageId) {
+          setDetectedPage(String(res.data.pageId));
+          onDetectedPageChange(String(res.data.pageId));
+        }
       }
-    });
+    );
 
     return () => {
-      window.chrome?.runtime?.onMessage?.removeListener(handleRuntimeMsg);
+      window.chrome?.runtime?.onMessage?.removeListener(onMessage);
     };
-  }, [isExtensionEnv, portalMappings, autoFillOnLoad, activeCase, mapPageId]);
-
-  const handleFillPage = async (targetPageId?: string, isAuto = false) => {
-    if (!activeCase) {
-      setStatusMsg("Select a vehicle case first.");
-      return;
-    }
-    const pageId = targetPageId || detectedPage || (activeCase.stage === "stage_a" ? "A1" : "B1");
-    const pageMap = portalMappings.pages[pageId];
-    if (!pageMap || Object.keys(pageMap.fields).length === 0) {
-      setStatusMsg(`No fields mapped for ${pageId} yet — open Map Portal Fields.`);
-      return;
-    }
-
-    const payload = await fetchPortalPayload(activeCase.case_id);
-    const pageValues = payload.pages[pageId] ?? {};
-    const unresolvedFlags = payload.flags.filter(
-      (f) => !f.resolved && (f.severity === "error" || f.severity === "warning")
-    );
-    const mappedFieldNames = new Set(Object.keys(pageMap.fields));
-    const pageHasFlags = unresolvedFlags.some((f) => mappedFieldNames.has(f.field));
-
-    if (isAuto && pageHasFlags) {
-      setStatusMsg(`Auto-fill paused on ${pageId}: review amber/red flags first.`);
-      return;
-    }
-
-    const res = await sendToActiveTab({
-      type: "FILL_WIZARD_PAGE",
-      pageId,
-      mapping: pageMap,
-      values: pageValues
-    });
-    if (res?.ok) {
-      setStatusMsg(`Filled ${res.filledCount ?? 0} field(s) on ${pageId}. Review & click Next yourself.`);
-    } else {
-      setStatusMsg(String(res?.error || "Open the State portal tab to fill fields."));
-    }
-  };
+  }, [isExtensionEnv, portalMappings, autoFillOnLoad, activeCase, mapPageId, handleFillPage, onDetectedPageChange, onMappingsUpdated]);
 
   const startPicking = async (field: string) => {
+    const res = await ensureAndSendToActiveTab({ type: "START_FIELD_PICK", field }, true);
+    if (!res.ok) {
+      setTabConnected(false);
+      setPickingField(null);
+      setStatusIsError(true);
+      setStatusMsg(res.error || "Could not start field picker on this tab.");
+      return;
+    }
+    setTabConnected(true);
+    setPickingAnchor(false);
     setPickingField(field);
-    setStatusMsg(`Click the "${field}" input on the webpage...`);
-    await sendToActiveTab({ type: "START_FIELD_PICK", field });
+    setStatusIsError(false);
+    setStatusMsg(`Hover & click the "${field}" input on the portal (blue outline shows)...`);
   };
 
   const startPickingAnchor = async () => {
-    setStatusMsg(`Click the unique heading/title on the webpage for ${mapPageId}...`);
-    await sendToActiveTab({ type: "START_ANCHOR_PICK", pageId: mapPageId });
+    const res = await ensureAndSendToActiveTab(
+      { type: "START_ANCHOR_PICK", pageId: mapPageId },
+      true
+    );
+    if (!res.ok) {
+      setTabConnected(false);
+      setPickingAnchor(false);
+      setStatusIsError(true);
+      setStatusMsg(res.error || "Could not start anchor picker on this tab.");
+      return;
+    }
+    setTabConnected(true);
+    setPickingField(null);
+    setPickingAnchor(true);
+    setStatusIsError(false);
+    setStatusMsg(`Hover & click the unique heading for ${mapPageId} on the portal...`);
+  };
+
+  const cancelPicking = async () => {
+    setPickingField(null);
+    setPickingAnchor(false);
+    await ensureAndSendToActiveTab({ type: "CANCEL_PICK" }, false);
+    setStatusIsError(false);
+    setStatusMsg("Picker cancelled.");
   };
 
   const updateDateFormat = async (field: string, fmt: DateFormat) => {
@@ -291,14 +449,24 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
 
   return (
     <div className="sidepanel-bar">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-        <div>
-          <strong>State Portal Filler</strong>{" "}
-          <span className="pill pill-stage-a">{detectedPage || "No page detected"}</span>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+          <strong>State Portal Filler</strong>
+          <span className={`pill ${tabConnected ? "pill-ready" : "pill-waking"}`}>
+            {tabConnected ? "Tab Connected" : "Not Connected"}
+          </span>
+          {detectedPage && <span className="pill pill-stage-a">{detectedPage}</span>}
         </div>
-        <button type="button" onClick={() => setMappingMode((m) => !m)}>
-          {mappingMode ? "Done Mapping" : "Map Fields"}
-        </button>
+        <div style={{ display: "flex", gap: 4 }}>
+          {!tabConnected && (
+            <button type="button" onClick={() => void connectPortalTab()}>
+              Connect Tab
+            </button>
+          )}
+          <button type="button" onClick={() => setMappingMode((m) => !m)}>
+            {mappingMode ? "Done Mapping" : "Map Fields"}
+          </button>
+        </div>
       </div>
 
       <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
@@ -321,7 +489,14 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
         </label>
       </div>
 
-      {statusMsg && <div className="muted" style={{ color: "var(--primary)" }}>{statusMsg}</div>}
+      {statusMsg && (
+        <div
+          className={statusIsError ? "flag-box flag-error" : "muted"}
+          style={statusIsError ? undefined : { color: "var(--primary)", fontWeight: 600 }}
+        >
+          {statusMsg}
+        </div>
+      )}
 
       {mappingMode && (
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -329,18 +504,37 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
             <select value={mapPageId} onChange={(e) => setMapPageId(e.target.value)}>
               {Object.keys(allPages).map((pid) => (
                 <option key={pid} value={pid}>
-                  {pid.startsWith("A") ? `Stage A — Page ${pid.slice(1)}` : `Stage B — Page ${pid.slice(1)}`}
+                  {pid.startsWith("A")
+                    ? `Stage A — Page ${pid.slice(1)}`
+                    : `Stage B — Page ${pid.slice(1)}`}
                 </option>
               ))}
             </select>
-            <button type="button" onClick={() => void startPickingAnchor()}>
-              Pick Page Anchor
+            <button
+              type="button"
+              className={pickingAnchor ? "primary" : ""}
+              onClick={() => void startPickingAnchor()}
+            >
+              {pickingAnchor ? "Click heading..." : "Pick Page Anchor"}
             </button>
+            {(pickingField || pickingAnchor) && (
+              <button type="button" className="danger" onClick={() => void cancelPicking()}>
+                Cancel
+              </button>
+            )}
           </div>
           <div className="muted">
             Anchor: <code>{portalMappings.pages[mapPageId]?.anchorText || "(Not set)"}</code>
           </div>
-          <div style={{ maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+          <div
+            style={{
+              maxHeight: 210,
+              overflowY: "auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: 4
+            }}
+          >
             {currentFields.map((field) => {
               const recipe = currentMapped[field];
               return (
@@ -403,6 +597,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
                   const parsed = JSON.parse(await file.text()) as PortalMappings;
                   const saved = await savePortalMappings(parsed);
                   onMappingsUpdated(saved);
+                  setStatusIsError(false);
                   setStatusMsg("Imported portal mappings backup.");
                 }}
               />

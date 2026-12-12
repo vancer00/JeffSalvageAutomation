@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from shared.receipts import reconcile_stage_a_receipts
 from shared.schemas import (
     GpuStatus,
     OfficerProfile,
@@ -193,6 +194,13 @@ def create_hub_app(
                 detail="Invalid or missing X-Hub-Token",
             )
 
+    def _build_reconciliations() -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for cid, c in store.cases.items():
+            if c.stage == "stage_a" and c.stage_a is not None:
+                out[cid] = reconcile_stage_a_receipts(c.stage_a).model_dump(mode="json")
+        return out
+
     def _build_queue_payload() -> dict[str, Any]:
         return {
             "active_case_id": store.active_case_id,
@@ -200,6 +208,7 @@ def create_hub_app(
             "unassigned_receipts": [
                 r.model_dump(mode="json") for r in store.unassigned_receipts.values()
             ],
+            "reconciliations": _build_reconciliations(),
         }
 
     def _build_full_state() -> dict[str, Any]:
@@ -215,10 +224,10 @@ def create_hub_app(
     async def _on_gpu_status(new_status: GpuStatus) -> None:
         await ws_manager.broadcast("gpu_status_changed", {"gpu_status": new_status})
 
-    async def _on_progress(case_id: str, step: str, progress: float) -> None:
+    async def _on_progress(case_id: str, step: str, progress: float, active: bool = True) -> None:
         await ws_manager.broadcast(
             "case_extraction_progress",
-            {"case_id": case_id, "step": step, "progress": progress},
+            {"case_id": case_id, "step": step, "progress": progress, "active": active},
         )
 
     @app.get("/api/health")
@@ -249,9 +258,15 @@ def create_hub_app(
         if not payloads:
             raise HTTPException(status_code=400, detail="All uploaded files were empty")
 
-        case = await pipeline.ingest_single_case(
-            payloads, on_gpu_status=_on_gpu_status, on_progress=_on_progress
+        await _on_progress(
+            "upload", f"Starting extraction for {len(payloads)} file(s)...", 0.05
         )
+        try:
+            case = await pipeline.ingest_single_case(
+                payloads, on_gpu_status=_on_gpu_status, on_progress=_on_progress
+            )
+        finally:
+            await _on_progress("upload", "Extraction complete", 1.0, active=False)
         store.active_case_id = case.case_id
         store.persist_session_state()
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
@@ -269,7 +284,15 @@ def create_hub_app(
             data = await f.read()
             if data:
                 payloads.append((f.filename or "document.pdf", data))
-        result = await pipeline.ingest_bulk_batch(payloads, on_gpu_status=_on_gpu_status)
+        await _on_progress(
+            "batch", f"Starting batch extraction for {len(payloads)} file(s)...", 0.05
+        )
+        try:
+            result = await pipeline.ingest_bulk_batch(
+                payloads, on_gpu_status=_on_gpu_status, on_progress=_on_progress
+            )
+        finally:
+            await _on_progress("batch", "Batch extraction complete", 1.0, active=False)
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
         if result["unassigned_receipts"]:
             await ws_manager.broadcast(
@@ -334,8 +357,25 @@ def create_hub_app(
             case.status = "submitted"
         updated = store.upsert_case(case)
         dumped = updated.model_dump(mode="json")
-        await ws_manager.broadcast("case_updated", {"case": dumped})
+        recon = (
+            reconcile_stage_a_receipts(updated.stage_a).model_dump(mode="json")
+            if updated.stage == "stage_a" and updated.stage_a is not None
+            else None
+        )
+        await ws_manager.broadcast("case_updated", {"case": dumped, "reconciliation": recon})
         return dumped
+
+    @app.get(
+        "/api/cases/{case_id}/receipt-reconciliation",
+        dependencies=[Depends(verify_local_token)],
+    )
+    async def get_receipt_reconciliation(case_id: str) -> dict[str, Any]:
+        case = store.cases.get(case_id)
+        if case is None:
+            raise HTTPException(status_code=404, detail="Case not found")
+        if case.stage != "stage_a" or case.stage_a is None:
+            raise HTTPException(status_code=400, detail="Receipt reconciliation is Stage A only")
+        return reconcile_stage_a_receipts(case.stage_a).model_dump(mode="json")
 
     @app.get("/api/cases/{case_id}/portal-payload", dependencies=[Depends(verify_local_token)])
     async def get_portal_payload(case_id: str) -> dict[str, Any]:
@@ -360,7 +400,12 @@ def create_hub_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         dumped = updated.model_dump(mode="json")
-        await ws_manager.broadcast("case_updated", {"case": dumped})
+        recon = (
+            reconcile_stage_a_receipts(updated.stage_a).model_dump(mode="json")
+            if updated.stage == "stage_a" and updated.stage_a is not None
+            else None
+        )
+        await ws_manager.broadcast("case_updated", {"case": dumped, "reconciliation": recon})
         await ws_manager.broadcast(
             "unassigned_receipts_updated",
             {

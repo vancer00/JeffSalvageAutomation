@@ -12,7 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from shared.dates import DEFAULT_PORTAL_DATE_FORMAT, DateFormat, format_portal_date
-from shared.parsers import OwnershipType, format_us_phone
+from shared.parsers import OwnershipType, format_us_phone, split_person_name
 
 DocumentKind = Literal[
     "TR-13A_P1",
@@ -151,6 +151,9 @@ class StageAData(BaseModel):
 
     # Portal Page 1
     owner_name: str = ""
+    owner_first_name: str = ""
+    owner_middle_name: str = ""
+    owner_last_name: str = ""
     owner_phone: str = ""
     owner_phone_source: Literal["form", "margin", "manual", "missing"] = "missing"
     ownership_type: OwnershipType = "Individual"
@@ -188,11 +191,12 @@ class StageAData(BaseModel):
     applicant_dln: str = ""
     mi_dln: str = ""
 
-    # Lightweight 2-column TR-13A vs. Receipts eyeball view
+    # Lightweight 2-column TR-13A vs. Receipts reconciliation
     tr13a_repairs_explanation: str = ""
     tr13a_part4_repairs_inspected: str = ""
     tr13a_major_parts: list[MajorComponentPartRow] = Field(default_factory=list)
     receipt_parts: list[ReceiptPartItem] = Field(default_factory=list)
+    verified_part_keys: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_derived_fields(self) -> StageAData:
@@ -200,6 +204,19 @@ class StageAData(BaseModel):
         self.dln_state = (self.dln_state or "MI").strip().upper()
         if self.owner_phone:
             self.owner_phone = format_us_phone(self.owner_phone)
+        if self.ownership_type == "Individual":
+            if self.owner_name and not (self.owner_first_name or self.owner_last_name):
+                parts = split_person_name(self.owner_name)
+                self.owner_first_name = parts.first_name
+                self.owner_middle_name = parts.middle_name
+                self.owner_last_name = parts.last_name
+            elif (self.owner_first_name or self.owner_last_name) and not self.owner_name:
+                name_bits = (
+                    self.owner_first_name,
+                    self.owner_middle_name,
+                    self.owner_last_name,
+                )
+                self.owner_name = " ".join(p for p in name_bits if p).strip()
         if self.mechanics:
             idx = max(0, min(self.selected_mechanic_index, len(self.mechanics) - 1))
             self.selected_mechanic_index = idx
@@ -222,11 +239,15 @@ class StageAData(BaseModel):
             if self.police_complaint_number_override is not None
             else profile.police_complaint_number
         )
+        is_ind = self.ownership_type == "Individual"
         return {
             "A1": {
-                "owner_name": self.owner_name,
-                "owner_phone": self.owner_phone,
                 "ownership_type": self.ownership_type,
+                "owner_name": self.owner_name,
+                "owner_first_name": self.owner_first_name if is_ind else "",
+                "owner_middle_name": self.owner_middle_name if is_ind else "",
+                "owner_last_name": self.owner_last_name if is_ind else "",
+                "owner_phone": self.owner_phone,
             },
             "A2": {
                 "officer_agency": profile.agency,

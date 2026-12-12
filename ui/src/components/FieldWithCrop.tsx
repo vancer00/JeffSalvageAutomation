@@ -7,6 +7,7 @@ interface FieldWithCropProps {
   crop?: FieldCropMeta;
   flags?: ValidationFlag[];
   onApplySuggestion?: (value: string) => void;
+  onFocusCrop?: (crop: FieldCropMeta, label: string) => void;
   badge?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -16,10 +17,13 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
   crop,
   flags = [],
   onApplySuggestion,
+  onFocusCrop,
   badge,
   children
 }) => {
   const [useEnhanced, setUseEnhanced] = useState(Boolean(crop?.enhanced_crop_url));
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
   const unresolved = flags.filter((f) => !f.resolved);
   const hasError = unresolved.some((f) => f.severity === "error");
   const hasWarning = unresolved.some((f) => f.severity === "warning");
@@ -30,6 +34,15 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
       : crop?.crop_url
         ? assetUrl(crop.crop_url)
         : "";
+
+  const handleSnippetClick = () => {
+    if (!crop) return;
+    if (onFocusCrop) {
+      onFocusCrop(crop, label);
+    } else {
+      setLightboxOpen(true);
+    }
+  };
 
   return (
     <div
@@ -42,20 +55,30 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
 
       {children}
 
-      {imgUrl && (
-        <div className="crop-strip">
+      {imgUrl && crop && (
+        <div
+          className="crop-strip clickable"
+          title={onFocusCrop ? "Click to focus & highlight in main PDF viewer" : "Click to zoom"}
+          onClick={handleSnippetClick}
+        >
           <img src={imgUrl} alt={`${label} scan crop`} loading="lazy" />
-          {crop?.enhanced_crop_url && (
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <div className="crop-strip-footer">
+            <span className="crop-hint">
+              {onFocusCrop ? "Click snippet to highlight in PDF" : "Click snippet to zoom"}
+            </span>
+            {crop.enhanced_crop_url && (
               <button
                 type="button"
                 style={{ fontSize: 10, padding: "2px 6px" }}
-                onClick={() => setUseEnhanced((v) => !v)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setUseEnhanced((v) => !v);
+                }}
               >
                 {useEnhanced ? "Show Original Color" : "Show Red-Boosted"}
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -81,6 +104,24 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
           )}
         </div>
       ))}
+
+      {lightboxOpen && imgUrl && (
+        <div className="modal-backdrop" onClick={() => setLightboxOpen(false)}>
+          <div className="modal" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong>{label} — Enlarged Snippet</strong>
+              <button type="button" onClick={() => setLightboxOpen(false)}>
+                Close
+              </button>
+            </div>
+            <img
+              src={imgUrl}
+              alt={`${label} zoomed`}
+              style={{ width: "100%", border: "1px solid var(--border)", borderRadius: 4 }}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

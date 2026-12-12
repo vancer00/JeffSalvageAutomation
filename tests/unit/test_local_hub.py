@@ -215,6 +215,9 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
                     "title_number": "OH-112233",
                     "title_state": "OH",
                     "title_state_inferred": False,
+                    "bboxes": {
+                        "title_state": [0.10, 0.05, 0.55, 0.14],
+                    },
                 },
             },
             # Parts Receipt (donor VIN -> routes to Unassigned Receipts tray!)
@@ -240,6 +243,15 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
     evil = client.get("/api/state", headers={"Origin": "https://evil-site.example"})
     assert evil.status_code == 403
 
+    def _next_of_type(ws: Any, target: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        seen: list[dict[str, Any]] = []
+        for _ in range(30):
+            ev = ws.receive_json()
+            seen.append(ev)
+            if ev["type"] == target:
+                return ev, seen
+        raise AssertionError(f"Did not receive event {target!r}; saw {[e['type'] for e in seen]}")
+
     # Connect two concurrent WebSocket clients (simulating Desktop App + Browser Extension)
     with client.websocket_connect("/ws") as ws_desktop, client.websocket_connect("/ws") as ws_ext:
         snap1 = ws_desktop.receive_json()
@@ -262,20 +274,27 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         assert len(batch["unassigned_receipts"]) == 1
         case_id = batch["cases"][0]["case_id"]
         receipt_id = batch["unassigned_receipts"][0]["receipt_id"]
-        # Vehicle Title merged cleanly onto the Stage A case and confirmed title_state="OH"
+        # Vehicle Title merged cleanly onto the Stage A case and confirmed title_state="OH" (#25)
         assert batch["cases"][0]["stage_a"]["title_state"] == "OH"
         assert batch["cases"][0]["stage_a"]["title_state_inferred"] is False
+        assert "title_state" in batch["cases"][0]["crops"]
+        assert not any(f["field"] == "title_state" for f in batch["cases"][0]["flags"])
 
-        # Both WS clients receive gpu_status_changed then queue_updated in real time
-        assert ws_desktop.receive_json()["type"] == "gpu_status_changed"
-        assert ws_ext.receive_json()["type"] == "gpu_status_changed"
-        ev_d = ws_desktop.receive_json()
-        ev_e = ws_ext.receive_json()
-        assert ev_d["type"] == "queue_updated"
-        assert ev_e["type"] == "queue_updated"
+        # Both WS clients receive progress events (#19), gpu_status_changed, then queue_updated
+        ev_d, seen_d = _next_of_type(ws_desktop, "queue_updated")
+        ev_e, seen_e = _next_of_type(ws_ext, "queue_updated")
+        assert any(e["type"] == "case_extraction_progress" for e in seen_d)
+        assert any(e["type"] == "gpu_status_changed" for e in seen_d)
+        assert any(e["type"] == "case_extraction_progress" for e in seen_e)
+        assert case_id in ev_d["payload"]["reconciliations"]
         # Drain unassigned_receipts_updated
-        assert ws_desktop.receive_json()["type"] == "unassigned_receipts_updated"
-        assert ws_ext.receive_json()["type"] == "unassigned_receipts_updated"
+        _next_of_type(ws_desktop, "unassigned_receipts_updated")
+        _next_of_type(ws_ext, "unassigned_receipts_updated")
+
+        # Before receipt assignment, "Hood" from Part 2 explanation should be missing (#22)
+        recon_before = client.get(f"/api/cases/{case_id}/receipt-reconciliation")
+        assert recon_before.status_code == 200
+        assert recon_before.json()["missing_count"] >= 1
 
         # Assign receipt to Stage A case
         assign = client.post(
@@ -283,10 +302,16 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         )
         assert assign.status_code == 200
         assert len(assign.json()["stage_a"]["receipt_parts"]) == 1
-        assert ws_desktop.receive_json()["type"] == "case_updated"
-        assert ws_ext.receive_json()["type"] == "case_updated"
-        assert ws_desktop.receive_json()["type"] == "unassigned_receipts_updated"
-        assert ws_ext.receive_json()["type"] == "unassigned_receipts_updated"
+        _next_of_type(ws_desktop, "case_updated")
+        _next_of_type(ws_ext, "case_updated")
+        _next_of_type(ws_desktop, "unassigned_receipts_updated")
+        _next_of_type(ws_ext, "unassigned_receipts_updated")
+
+        # After receipt assignment, "Hood Assembly" matches "Replaced hood" (#22)
+        recon_after = client.get(f"/api/cases/{case_id}/receipt-reconciliation")
+        assert recon_after.status_code == 200
+        assert recon_after.json()["missing_count"] == 0
+        assert recon_after.json()["matched_count"] >= 1
 
         # Inline edit phone quick-paste syncs to both clients
         patch = client.patch(
@@ -295,11 +320,11 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         )
         assert patch.status_code == 200
         assert patch.json()["stage_a"]["owner_phone"] == "(517) 555-9988"
-        assert ws_desktop.receive_json()["type"] == "case_updated"
-        assert ws_ext.receive_json()["type"] == "case_updated"
+        _next_of_type(ws_desktop, "case_updated")
+        _next_of_type(ws_ext, "case_updated")
 
         # End Shift Purge syncs session_purged to both clients
         purge = client.post("/api/session/purge")
         assert purge.status_code == 200
-        assert ws_desktop.receive_json()["type"] == "session_purged"
-        assert ws_ext.receive_json()["type"] == "session_purged"
+        _next_of_type(ws_desktop, "session_purged")
+        _next_of_type(ws_ext, "session_purged")

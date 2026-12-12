@@ -1,17 +1,20 @@
 {
   "manifest_version": 3,
   "name": "JeffAutomation — Michigan Salvage Inspection Side Panel",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "100% local Chrome/Edge Side Panel synced with JeffAutomation Local Hub (127.0.0.1:47821). Safe human-in-the-loop wizard filler — never auto-submits.",
   "permissions": [
     "sidePanel",
     "activeTab",
+    "scripting",
     "storage"
   ],
   "host_permissions": [
     "http://127.0.0.1:47821/*"
   ],
   "optional_host_permissions": [
+    "https://dsvsesvc.sos.state.mi.us/*",
+    "https://*.state.mi.us/*",
     "https://*.michigan.gov/*",
     "http://127.0.0.1/*"
   ],
@@ -27,11 +30,14 @@
   "content_scripts": [
     {
       "matches": [
+        "https://dsvsesvc.sos.state.mi.us/*",
+        "https://*.state.mi.us/*",
         "https://*.michigan.gov/*",
         "http://127.0.0.1/*",
         "http://localhost/*",
         "file://*/*"
       ],
+      "all_frames": true,
       "js": [
         "src/content.js"
       ],

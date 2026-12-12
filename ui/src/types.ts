@@ -87,6 +87,9 @@ export interface FieldCropMeta {
 
 export interface StageAData {
   owner_name: string;
+  owner_first_name: string;
+  owner_middle_name: string;
+  owner_last_name: string;
   owner_phone: string;
   owner_phone_source: "form" | "margin" | "manual" | "missing";
   ownership_type: OwnershipType;
@@ -118,6 +121,41 @@ export interface StageAData {
   tr13a_part4_repairs_inspected: string;
   tr13a_major_parts: MajorComponentPartRow[];
   receipt_parts: ReceiptPartItem[];
+  verified_part_keys: string[];
+}
+
+export interface ReconciliationRow {
+  row_key: string;
+  source: "part3_table" | "part2_narrative";
+  tr13a_label: string;
+  tr13a_detail: string;
+  status: "matched" | "missing_receipt" | "verified_manually";
+  matched_receipt: ReceiptPartItem | null;
+  match_score: number;
+}
+
+export interface ReceiptReconciliation {
+  rows: ReconciliationRow[];
+  extra_receipt_items: ReceiptPartItem[];
+  matched_count: number;
+  missing_count: number;
+  verified_manually_count: number;
+  extra_count: number;
+  no_repairs_title_expected: boolean;
+}
+
+export interface ExtractionProgress {
+  active: boolean;
+  step: string;
+  progress: number;
+}
+
+export interface CropFocusTarget {
+  documentId: string;
+  pageIndex: number;
+  bbox?: [number, number, number, number];
+  label: string;
+  nonce: number;
 }
 
 export interface StageBData {
@@ -218,6 +256,7 @@ export interface HubStateSnapshot {
   active_case_id: string | null;
   cases: InspectionCase[];
   unassigned_receipts: UnassignedReceipt[];
+  reconciliations?: Record<string, ReceiptReconciliation>;
   gpu_status: GpuStatus;
   officer_profile: OfficerProfile;
   hub_config: HubConfig;

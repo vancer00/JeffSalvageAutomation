@@ -80,7 +80,41 @@ def test_extract_all_tr13a_pages_and_dynamic_crops_in_ram() -> None:
 
     dyn = extract_dynamic_crops(
         page,
-        {"receipt_part_1": (0.1, 0.2, 0.6, 0.3), "bad": (0.5, 0.5, 0.2, 0.2)},
+        {
+            "receipt_part_1": (0.1, 0.2, 0.6, 0.3),
+            "qwen_1000_scale": (100.0, 200.0, 500.0, 300.0),
+            "bad": (0.5, 0.5, 0.2, 0.2),
+        },
     )
     assert "receipt_part_1" in dyn
+    assert "qwen_1000_scale" in dyn
+    assert dyn["qwen_1000_scale"].bbox[0] < 0.15
     assert "bad" not in dyn
+
+
+def test_scanner_margin_shift_and_shrink_to_fit_auto_registration() -> None:
+    """Verify ink content-box auto-registration cancels out scanner shift & scaling (#20)."""
+    from shared.crops import detect_ink_content_box
+
+    # Create a 1200x1550 scanned page where TR-13B is shrunk to 90% and shifted down 4%
+    width, height = 1200, 1550
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    # Outer form frame shifted/scaled: x in [0.10, 0.89], y in [0.09, 0.89]
+    fx1, fy1 = int(width * 0.10), int(height * 0.09)
+    fx2, fy2 = int(width * 0.89), int(height * 0.89)
+    draw.rectangle([fx1, fy1, fx2, fy2], outline=(20, 20, 20), width=4)
+
+    # Place a dark handwritten block at the shifted equivalent of control_number inside the frame
+    cbox = detect_ink_content_box(img)
+    assert cbox is not None
+    assert abs(cbox[0] - 0.10) < 0.015
+    assert abs(cbox[1] - 0.09) < 0.015
+
+    crops = extract_template_crops(
+        img, "tr13b_0417", page_index=0, fields=["control_number", "public_vin"], auto_register=True
+    )
+    # Registered bbox must shift down relative to raw template bbox (0.038 -> ~0.078+)
+    assert crops["control_number"].bbox[1] > 0.065
+    assert crops["public_vin"].bbox[1] > 0.220

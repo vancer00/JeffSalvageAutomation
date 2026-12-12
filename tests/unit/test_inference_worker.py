@@ -132,7 +132,8 @@ def test_tr13a_p1_combined_owner_dln_and_pass2_vin_reread() -> None:
     assert fields["applicant_dln"] == "M456789012345"
     assert fields["vin"] == "1HGCM82633A004352"
     assert fields["title_state"] == "MI"
-    assert fields["title_state_inferred"] is True
+    # Title number "MI-55443322" explicitly carries the MI state prefix (#25)
+    assert fields["title_state_inferred"] is False
 
 
 def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:

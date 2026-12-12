@@ -36,7 +36,7 @@ export const DropZones: React.FC<DropZonesProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="dropzone-grid">
         <div
-          className={`dropzone ${dragTarget === "single" ? "drag-over" : ""}`}
+          className={`dropzone ${dragTarget === "single" ? "drag-over" : ""} ${busy ? "disabled-busy" : ""}`}
           onClick={() => !busy && singleRef.current?.click()}
           onDragOver={(e) => {
             e.preventDefault();
@@ -62,7 +62,7 @@ export const DropZones: React.FC<DropZonesProps> = ({
         </div>
 
         <div
-          className={`dropzone ${dragTarget === "bulk" ? "drag-over" : ""}`}
+          className={`dropzone ${dragTarget === "bulk" ? "drag-over" : ""} ${busy ? "disabled-busy" : ""}`}
           onClick={() => !busy && bulkRef.current?.click()}
           onDragOver={(e) => {
             e.preventDefault();
@@ -88,7 +88,24 @@ export const DropZones: React.FC<DropZonesProps> = ({
         </div>
       </div>
 
-      {busy && <div className="muted">Extracting &amp; slicing handwriting crops...</div>}
+      {busy && (
+        <div
+          style={{
+            background: "#1e3a8a",
+            color: "#ffffff",
+            borderRadius: 6,
+            padding: "8px 10px",
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontWeight: 600,
+            fontSize: 12
+          }}
+        >
+          <span className="spinner" />
+          <span>Processing PDFs on 4080 — please wait...</span>
+        </div>
+      )}
 
       {unassignedReceipts.length > 0 && (
         <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 6 }}>

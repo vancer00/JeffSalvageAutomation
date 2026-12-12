@@ -24,17 +24,24 @@
     <!-- Stage A Page 1 -->
     <section class="step active" data-step="1">
       <h2>Stage A — Page 1: Owner &amp; Ownership Information</h2>
-      <label for="a1_owner_name">Owner Name</label>
-      <input id="a1_owner_name" name="owner_name" type="text" />
+      <label>Ownership Type</label>
+      <div class="radio-row">
+        <label><input type="radio" name="ownership_type" value="Individual" onchange="onOwnershipChange('Individual')" /> Individual</label>
+        <label><input type="radio" name="ownership_type" value="Business" onchange="onOwnershipChange('Business')" /> Business</label>
+      </div>
+
+      <div id="a1_owner_name_container">
+        <label for="a1_owner_first">Owner First Name</label>
+        <input id="a1_owner_first" name="owner_first_name" type="text" />
+        <label for="a1_owner_middle">Owner Middle Name (Optional)</label>
+        <input id="a1_owner_middle" name="owner_middle_name" type="text" />
+        <label for="a1_owner_last">Owner Last Name</label>
+        <input id="a1_owner_last" name="owner_last_name" type="text" />
+      </div>
 
       <label for="a1_owner_phone">Owner Phone Number</label>
       <input id="a1_owner_phone" name="owner_phone" type="tel" />
 
-      <label>Ownership Type</label>
-      <div class="radio-row">
-        <label><input type="radio" name="ownership_type" value="Individual" /> Individual</label>
-        <label><input type="radio" name="ownership_type" value="Business" /> Business</label>
-      </div>
       <div class="nav"><span>Step 1 of 4</span><button type="button" class="primary" onclick="goStep(2)">Next &rarr;</button></div>
     </section>
 
@@ -135,6 +142,28 @@
         el.classList.toggle("active", Number(el.dataset.step) === stepNum);
       });
       window.location.hash = "stage-a-page-" + stepNum;
+    }
+
+    function onOwnershipChange(kind) {
+      const container = document.getElementById("a1_owner_name_container");
+      container.innerHTML = "";
+      setTimeout(() => {
+        if (kind === "Business") {
+          container.innerHTML = `
+            <label for="a1_owner_name">Business / Owner Name</label>
+            <input id="a1_owner_name" name="owner_name" type="text" />
+          `;
+        } else {
+          container.innerHTML = `
+            <label for="a1_owner_first">Owner First Name</label>
+            <input id="a1_owner_first" name="owner_first_name" type="text" />
+            <label for="a1_owner_middle">Owner Middle Name (Optional)</label>
+            <input id="a1_owner_middle" name="owner_middle_name" type="text" />
+            <label for="a1_owner_last">Owner Last Name</label>
+            <input id="a1_owner_last" name="owner_last_name" type="text" />
+          `;
+        }
+      }, 150);
     }
 
     function onHasDlnChange(isYes) {

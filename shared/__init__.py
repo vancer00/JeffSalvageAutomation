@@ -20,6 +20,13 @@ from shared.parsers import (
     split_owner_and_dln,
     split_person_name,
 )
+from shared.receipts import (
+    NormalizedPartSignature,
+    ReceiptReconciliation,
+    ReconciliationRow,
+    normalize_part_label,
+    reconcile_stage_a_receipts,
+)
 from shared.schemas import (
     FEDERAL_THEFT_PARTS,
     AddressData,
@@ -72,6 +79,7 @@ __all__ = [
     "InspectionCase",
     "MajorComponentPartRow",
     "MechanicCertification",
+    "NormalizedPartSignature",
     "OfficerProfile",
     "OwnerDlnSplit",
     "OwnershipClassification",
@@ -81,6 +89,8 @@ __all__ = [
     "PartsLabelingItem",
     "PersonNameParts",
     "ReceiptPartItem",
+    "ReceiptReconciliation",
+    "ReconciliationRow",
     "StageAData",
     "StageBData",
     "UnassignedReceipt",
@@ -98,10 +108,12 @@ __all__ = [
     "default_parts_labeling_items",
     "format_portal_date",
     "format_us_phone",
+    "normalize_part_label",
     "normalize_vin",
     "parse_address",
     "parse_dln_box",
     "parse_us_date",
+    "reconcile_stage_a_receipts",
     "split_owner_and_dln",
     "split_person_name",
     "suggest_vin_repairs",

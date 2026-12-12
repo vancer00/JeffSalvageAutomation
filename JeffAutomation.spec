@@ -24,6 +24,7 @@ hiddenimports = [
     "shared.parsers",
     "shared.dates",
     "shared.crops",
+    "shared.receipts",
     "dotenv",
     "uvicorn",
     "uvicorn.logging",

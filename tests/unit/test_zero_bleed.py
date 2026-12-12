@@ -22,6 +22,8 @@ _ALLOWED_URL_PREFIXES = (
     "http://{hub_host}",
     "http://localhost",
     "http://192.168.",
+    "https://dsvsesvc.sos.state.mi.us",
+    "https://*.state.mi.us",
     "https://*.michigan.gov",
     "http://www.w3.org/",
     "https://www.w3.org/",
@@ -103,11 +105,17 @@ def test_browser_extension_manifest_strict_csp_and_no_all_urls() -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert manifest["manifest_version"] == 3
+    assert "scripting" in manifest.get("permissions", [])
     host_perms = manifest.get("host_permissions", [])
     assert "<all_urls>" not in host_perms
     assert "http://*/*" not in host_perms
     assert "https://*/*" not in host_perms
     assert host_perms == ["http://127.0.0.1:47821/*"]
+
+    cs = manifest["content_scripts"][0]
+    assert cs.get("all_frames") is True
+    assert "https://dsvsesvc.sos.state.mi.us/*" in cs["matches"]
+    assert "https://*.state.mi.us/*" in cs["matches"]
 
     csp = manifest["content_security_policy"]["extension_pages"]
     assert "connect-src http://127.0.0.1:47821 ws://127.0.0.1:47821;" in csp

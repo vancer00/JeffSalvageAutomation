@@ -1,12 +1,21 @@
 import React, { useEffect, useState } from "react";
-import type { InspectionCase, OfficerProfile, StageAData } from "../types";
+import type {
+  FieldCropMeta,
+  InspectionCase,
+  OfficerProfile,
+  ReceiptReconciliation,
+  StageAData
+} from "../types";
 import { FieldWithCrop } from "./FieldWithCrop";
 
 interface StageAReviewProps {
   caseData: InspectionCase;
   profile: OfficerProfile;
+  reconciliation?: ReceiptReconciliation | null;
   activePortalPage?: string;
   onPatchStageA: (patch: Record<string, unknown>) => void;
+  onFocusCrop?: (crop: FieldCropMeta, label: string) => void;
+  onJumpToDocument?: (documentId: string, label: string) => void;
 }
 
 type StageATab = "A1" | "A2" | "A3" | "A4" | "RECEIPTS";
@@ -19,11 +28,26 @@ function formatUsPhoneInput(raw: string): string {
   return raw;
 }
 
+function splitFullNameClient(fullName: string): { first: string; middle: string; last: string } {
+  const tokens = fullName.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { first: "", middle: "", last: "" };
+  if (tokens.length === 1) return { first: tokens[0], middle: "", last: "" };
+  if (tokens.length === 2) return { first: tokens[0], middle: "", last: tokens[1] };
+  return {
+    first: tokens[0],
+    middle: tokens.slice(1, -1).join(" "),
+    last: tokens[tokens.length - 1]
+  };
+}
+
 export const StageAReview: React.FC<StageAReviewProps> = ({
   caseData,
   profile,
+  reconciliation,
   activePortalPage,
-  onPatchStageA
+  onPatchStageA,
+  onFocusCrop,
+  onJumpToDocument
 }) => {
   const a: StageAData = caseData.stage_a!;
   const [tab, setTab] = useState<StageATab>("A1");
@@ -39,6 +63,44 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 
   const flagsFor = (field: string) => caseData.flags.filter((f) => f.field === field);
 
+  const missingReceiptsCount = reconciliation?.missing_count ?? 0;
+
+  const handleToggleOwnership = () => {
+    const nextType = a.ownership_type === "Business" ? "Individual" : "Business";
+    if (nextType === "Individual" && !a.owner_first_name && !a.owner_last_name && a.owner_name) {
+      const sp = splitFullNameClient(a.owner_name);
+      onPatchStageA({
+        ownership_type: nextType,
+        owner_first_name: sp.first,
+        owner_middle_name: sp.middle,
+        owner_last_name: sp.last
+      });
+    } else {
+      onPatchStageA({ ownership_type: nextType });
+    }
+  };
+
+  const handleIndividualNameChange = (
+    part: "owner_first_name" | "owner_middle_name" | "owner_last_name",
+    value: string
+  ) => {
+    const nextFirst = part === "owner_first_name" ? value : a.owner_first_name;
+    const nextMiddle = part === "owner_middle_name" ? value : a.owner_middle_name;
+    const nextLast = part === "owner_last_name" ? value : a.owner_last_name;
+    const combined = [nextFirst, nextMiddle, nextLast].filter(Boolean).join(" ").trim();
+    onPatchStageA({
+      [part]: value,
+      owner_name: combined
+    });
+  };
+
+  const toggleManualVerified = (rowKey: string) => {
+    const existing = new Set(a.verified_part_keys ?? []);
+    if (existing.has(rowKey)) existing.delete(rowKey);
+    else existing.add(rowKey);
+    onPatchStageA({ verified_part_keys: Array.from(existing) });
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="tabs">
@@ -48,7 +110,12 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             ["A2", "P2: Officer"],
             ["A3", "P3: Address"],
             ["A4", "P4: Vehicle & DLN"],
-            ["RECEIPTS", `Receipts Check (${a.receipt_parts.length})`]
+            [
+              "RECEIPTS",
+              missingReceiptsCount > 0
+                ? `Receipts (${missingReceiptsCount} missing)`
+                : `Receipts Check (${a.receipt_parts.length})`
+            ]
           ] as const
         ).map(([id, label]) => (
           <button
@@ -72,7 +139,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                   ? "Extracted from older TR-13A"
                   : a.owner_phone
                     ? "Ready"
-                    : "Unflagged on Rev. 08/26 — paste from email"}
+                    : "Paste from applicant email if missing on Rev. 08/26"}
               </span>
             }
           >
@@ -89,27 +156,55 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           </FieldWithCrop>
 
           <FieldWithCrop
-            label="Owner Name (Split cleanly from TR-13A Combined Box)"
+            label={
+              a.ownership_type === "Business"
+                ? "Business / Owner Name (Split from TR-13A Combined Box)"
+                : "Individual Owner Name — First / Middle / Last (Split from TR-13A Box)"
+            }
             crop={caseData.crops.owner_name_and_dln}
+            onFocusCrop={onFocusCrop}
             badge={
               <button
                 type="button"
                 className={a.ownership_type === "Business" ? "primary" : ""}
                 style={{ fontSize: 11, padding: "2px 8px" }}
-                onClick={() =>
-                  onPatchStageA({
-                    ownership_type: a.ownership_type === "Business" ? "Individual" : "Business"
-                  })
-                }
+                onClick={handleToggleOwnership}
               >
                 {a.ownership_type} (Click to toggle)
               </button>
             }
           >
-            <input
-              value={a.owner_name}
-              onChange={(e) => onPatchStageA({ owner_name: e.target.value })}
-            />
+            {a.ownership_type === "Business" ? (
+              <input
+                placeholder="Business Name"
+                value={a.owner_name}
+                onChange={(e) => onPatchStageA({ owner_name: e.target.value })}
+              />
+            ) : (
+              <div className="row-3">
+                <input
+                  placeholder="First Name"
+                  value={a.owner_first_name}
+                  onChange={(e) =>
+                    handleIndividualNameChange("owner_first_name", e.target.value)
+                  }
+                />
+                <input
+                  placeholder="Middle (Optional)"
+                  value={a.owner_middle_name}
+                  onChange={(e) =>
+                    handleIndividualNameChange("owner_middle_name", e.target.value)
+                  }
+                />
+                <input
+                  placeholder="Last Name"
+                  value={a.owner_last_name}
+                  onChange={(e) =>
+                    handleIndividualNameChange("owner_last_name", e.target.value)
+                  }
+                />
+              </div>
+            )}
           </FieldWithCrop>
         </div>
       )}
@@ -169,7 +264,11 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 
       {tab === "A3" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <FieldWithCrop label="Street Address" crop={caseData.crops.owner_street}>
+          <FieldWithCrop
+            label="Street Address"
+            crop={caseData.crops.owner_street}
+            onFocusCrop={onFocusCrop}
+          >
             <input
               value={a.owner_address.street}
               onChange={(e) =>
@@ -178,7 +277,11 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             />
           </FieldWithCrop>
           <div className="row-3">
-            <FieldWithCrop label="City" crop={caseData.crops.owner_city}>
+            <FieldWithCrop
+              label="City"
+              crop={caseData.crops.owner_city}
+              onFocusCrop={onFocusCrop}
+            >
               <input
                 value={a.owner_address.city}
                 onChange={(e) =>
@@ -186,7 +289,11 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="State" crop={caseData.crops.owner_state}>
+            <FieldWithCrop
+              label="State"
+              crop={caseData.crops.owner_state}
+              onFocusCrop={onFocusCrop}
+            >
               <input
                 value={a.owner_address.state}
                 onChange={(e) =>
@@ -200,7 +307,11 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="ZIP Code" crop={caseData.crops.owner_zip}>
+            <FieldWithCrop
+              label="ZIP Code"
+              crop={caseData.crops.owner_zip}
+              onFocusCrop={onFocusCrop}
+            >
               <input
                 value={a.owner_address.zip_code}
                 onChange={(e) =>
@@ -254,6 +365,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             crop={caseData.crops.vin}
             flags={flagsFor("vin")}
             onApplySuggestion={(sug) => onPatchStageA({ vin: sug })}
+            onFocusCrop={onFocusCrop}
             badge={
               a.mechanic_page3_vin ? (
                 <span className="muted">
@@ -271,7 +383,11 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           </FieldWithCrop>
 
           <div className="row-2">
-            <FieldWithCrop label="Vehicle Title Number" crop={caseData.crops.title_number}>
+            <FieldWithCrop
+              label="Vehicle Title Number"
+              crop={caseData.crops.title_number}
+              onFocusCrop={onFocusCrop}
+            >
               <input
                 className="mono"
                 value={a.title_number}
@@ -280,25 +396,8 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="Vehicle Title State"
-              flags={flagsFor("title_state")}
-              badge={
-                a.title_state_inferred ? (
-                  <button
-                    type="button"
-                    style={{
-                      fontSize: 10,
-                      padding: "2px 6px",
-                      background: "var(--warning-soft)",
-                      color: "var(--warning)"
-                    }}
-                    onClick={() => onPatchStageA({ title_state_inferred: false })}
-                  >
-                    Confirm {a.title_state}
-                  </button>
-                ) : (
-                  <span className="date-confirm">Confirmed</span>
-                )
-              }
+              crop={caseData.crops.title_state}
+              onFocusCrop={onFocusCrop}
             >
               <input
                 value={a.title_state}
@@ -319,6 +418,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 ? caseData.crops.mechanic_2_cert_number
                 : caseData.crops.mechanic_1_cert_number
             }
+            onFocusCrop={onFocusCrop}
             badge={
               a.mechanics.length > 1 ? (
                 <select
@@ -351,6 +451,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           <FieldWithCrop
             label="Applicant Driver's License / State ID (Always collected — even for Businesses)"
             crop={caseData.crops.owner_name_and_dln}
+            onFocusCrop={onFocusCrop}
           >
             <div className="row-3">
               <select
@@ -385,62 +486,170 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 
       {tab === "RECEIPTS" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div className="muted">
-            Lightweight side-by-side eyeball check: TR-13A documented repairs (left) vs. attached
-            receipt parts (right).
-          </div>
-          <div className="eyeball-grid">
-            <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <strong>TR-13A Documented Repairs</strong>
-              <div>
-                <div className="muted">Part 2 Explanation</div>
-                <div>{a.tr13a_repairs_explanation || <em>(None extracted)</em>}</div>
+          {reconciliation?.no_repairs_title_expected ? (
+            <div className="card card-alt">
+              <strong>No Repairs / Parts Listed on TR-13A</strong>
+              <div className="muted" style={{ marginTop: 4 }}>
+                No repairs or receipts were found for this packet — verify the attached Vehicle
+                Title PDF instead.
               </div>
-              {a.tr13a_part4_repairs_inspected && (
-                <div>
-                  <div className="muted">Part 4 Mechanic Inspected</div>
-                  <div>{a.tr13a_part4_repairs_inspected}</div>
+            </div>
+          ) : (
+            <>
+              <div className="recon-summary">
+                <span className="pill pill-ready">
+                  Matched: {reconciliation?.matched_count ?? 0}
+                </span>
+                <span
+                  className={`pill ${(reconciliation?.missing_count ?? 0) > 0 ? "pill-waking" : "pill-ready"}`}
+                >
+                  Missing Receipt: {reconciliation?.missing_count ?? 0}
+                </span>
+                {(reconciliation?.verified_manually_count ?? 0) > 0 && (
+                  <span className="pill pill-stage-a">
+                    Verified Manually: {reconciliation?.verified_manually_count}
+                  </span>
+                )}
+                <span className="pill pill-manual">
+                  Extra Receipt Items: {reconciliation?.extra_count ?? 0}
+                </span>
+              </div>
+
+              {(reconciliation?.rows ?? []).length === 0 ? (
+                <div className="muted">
+                  No Part 3 component rows or Part 2 major component parts extracted yet.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {(reconciliation?.rows ?? []).map((row) => {
+                    const cls =
+                      row.status === "matched"
+                        ? "recon-matched"
+                        : row.status === "verified_manually"
+                          ? "recon-verified"
+                          : "recon-missing";
+                    return (
+                      <div key={row.row_key} className={`recon-row ${cls}`}>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 12 }}>{row.tr13a_label}</div>
+                          <div className="muted">
+                            {row.source === "part3_table" ? "TR-13A Part 3" : "TR-13A Part 2"}
+                            {row.tr13a_detail ? ` • ${row.tr13a_detail}` : ""}
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          {row.status === "matched" && row.matched_receipt ? (
+                            <>
+                              <div style={{ fontWeight: 700, color: "var(--success)" }}>
+                                ✓ {row.matched_receipt.part_name}
+                              </div>
+                              <div className="muted">
+                                {row.matched_receipt.seller || "Seller not listed"}
+                                {row.matched_receipt.invoice_or_donor_vin
+                                  ? ` • ${row.matched_receipt.invoice_or_donor_vin}`
+                                  : ""}
+                              </div>
+                              {row.matched_receipt.source_document_id && onJumpToDocument && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    style={{ fontSize: 10, padding: "2px 6px" }}
+                                    onClick={() =>
+                                      onJumpToDocument(
+                                        row.matched_receipt!.source_document_id,
+                                        row.matched_receipt!.part_name
+                                      )
+                                    }
+                                  >
+                                    View Receipt PDF
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              <div
+                                style={{
+                                  fontWeight: 700,
+                                  color:
+                                    row.status === "verified_manually"
+                                      ? "var(--primary)"
+                                      : "var(--warning)"
+                                }}
+                              >
+                                {row.status === "verified_manually"
+                                  ? "✓ Verified manually"
+                                  : "No matching receipt found"}
+                              </div>
+                              <label
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  fontSize: 11,
+                                  cursor: "pointer"
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  style={{ width: "auto" }}
+                                  checked={row.status === "verified_manually"}
+                                  onChange={() => toggleManualVerified(row.row_key)}
+                                />
+                                Mark verified manually
+                              </label>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-              <div>
-                <div className="muted">Part 3 Major Component Parts ({a.tr13a_major_parts.length})</div>
-                {a.tr13a_major_parts.length === 0 ? (
-                  <div className="muted">No Part 3 rows extracted.</div>
-                ) : (
+
+              {(reconciliation?.extra_receipt_items ?? []).length > 0 && (
+                <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <strong>Extra / Unmatched Receipt Items ({reconciliation!.extra_count})</strong>
                   <ul style={{ margin: "4px 0", paddingLeft: 16 }}>
-                    {a.tr13a_major_parts.map((row, idx) => (
+                    {reconciliation!.extra_receipt_items.map((item, idx) => (
                       <li key={idx}>
-                        <strong>{row.part_name}</strong>
-                        {row.year || row.make ? ` (${row.year} ${row.make})` : ""}
-                        {row.vin_or_id ? ` — ${row.vin_or_id}` : ""}
+                        <strong>{item.part_name}</strong>
+                        {item.seller ? ` — ${item.seller}` : ""}
+                        {item.invoice_or_donor_vin ? (
+                          <span className="muted"> ({item.invoice_or_donor_vin})</span>
+                        ) : null}
+                        {item.source_document_id && onJumpToDocument && (
+                          <button
+                            type="button"
+                            style={{ fontSize: 10, padding: "1px 5px", marginLeft: 6 }}
+                            onClick={() =>
+                              onJumpToDocument(item.source_document_id, item.part_name)
+                            }
+                          >
+                            View PDF
+                          </button>
+                        )}
                       </li>
                     ))}
                   </ul>
-                )}
-              </div>
-            </div>
-
-            <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <strong>Attached Receipt Parts ({a.receipt_parts.length})</strong>
-              {a.receipt_parts.length === 0 ? (
-                <div className="muted">
-                  No receipt parts attached yet. Drop receipts onto this case or attach from the
-                  Unassigned Receipts tray.
                 </div>
-              ) : (
-                <ul style={{ margin: "4px 0", paddingLeft: 16 }}>
-                  {a.receipt_parts.map((item, idx) => (
-                    <li key={idx}>
-                      <strong>{item.part_name}</strong>
-                      {item.seller ? ` — ${item.seller}` : ""}
-                      {item.invoice_or_donor_vin ? (
-                        <span className="muted"> ({item.invoice_or_donor_vin})</span>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
               )}
-            </div>
+            </>
+          )}
+
+          <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <strong>TR-13A Repair Notes (Reference)</strong>
+            <div className="muted">Part 2 Explanation:</div>
+            <div>{a.tr13a_repairs_explanation || <em>(None extracted)</em>}</div>
+            {a.tr13a_part4_repairs_inspected && (
+              <>
+                <div className="muted" style={{ marginTop: 4 }}>
+                  Part 4 Mechanic Inspected:
+                </div>
+                <div>{a.tr13a_part4_repairs_inspected}</div>
+              </>
+            )}
           </div>
         </div>
       )}

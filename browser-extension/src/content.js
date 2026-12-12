@@ -10,7 +10,14 @@
 (function () {
   "use strict";
 
+  // Idempotent guard so on-demand chrome.scripting.executeScript never duplicates listeners
+  if (window.__JEFF_AUTOMATION_LOADED__) {
+    return;
+  }
+  window.__JEFF_AUTOMATION_LOADED__ = true;
+
   const CONDITIONAL_PARENT_FIELDS = new Set([
+    "ownership_type",
     "has_dln",
     "has_public_vin_plate",
     "requires_parts_labeling"
@@ -357,6 +364,27 @@
     if (e.key === "Escape") stopPicker();
   }
 
+  function resolvePickInputTarget(target) {
+    if (!target || !target.matches) return target;
+    if (target.matches("input, select, textarea")) return target;
+    // Clicking a <label for="fieldId"> resolves cleanly to its linked input!
+    const lbl = target.tagName === "LABEL" ? target : target.closest?.("label");
+    if (lbl) {
+      const forId = lbl.getAttribute("for");
+      if (forId) {
+        const linked = document.getElementById(forId);
+        if (linked && linked.matches("input, select, textarea")) return linked;
+      }
+      const nested = lbl.querySelector("input, select, textarea");
+      if (nested) return nested;
+    }
+    const closestInput = target.closest?.(
+      "input, select, textarea, [role='combobox'], [role='textbox'], [role='radio']"
+    );
+    if (closestInput) return closestInput;
+    return target.querySelector?.("input, select, textarea") || target;
+  }
+
   function onPickClick(e) {
     if (!pickState) return;
     e.preventDefault();
@@ -379,10 +407,7 @@
       return;
     }
 
-    const inputEl =
-      target.matches("input, select, textarea")
-        ? target
-        : target.querySelector?.("input, select, textarea") || target;
+    const inputEl = resolvePickInputTarget(target);
     if (isForbiddenSubmitOrNavElement(inputEl)) {
       return;
     }
@@ -402,24 +427,27 @@
   function startPicker(state, bannerText) {
     stopPicker();
     pickState = state;
-    bannerEl = document.createElement("div");
-    bannerEl.textContent = bannerText;
-    Object.assign(bannerEl.style, {
-      position: "fixed",
-      top: "8px",
-      left: "50%",
-      transform: "translateX(-50%)",
-      zIndex: "2147483647",
-      background: "#1d4ed8",
-      color: "#ffffff",
-      padding: "8px 14px",
-      borderRadius: "8px",
-      fontFamily: "Segoe UI, system-ui, sans-serif",
-      fontSize: "13px",
-      fontWeight: "600",
-      boxShadow: "0 6px 20px rgba(0,0,0,0.3)"
-    });
-    document.body.appendChild(bannerEl);
+    if (window === window.top && document.body) {
+      bannerEl = document.createElement("div");
+      bannerEl.textContent = bannerText;
+      Object.assign(bannerEl.style, {
+        position: "fixed",
+        top: "8px",
+        left: "50%",
+        transform: "translateX(-50%)",
+        zIndex: "2147483647",
+        background: "#1d4ed8",
+        color: "#ffffff",
+        padding: "8px 14px",
+        borderRadius: "8px",
+        fontFamily: "Segoe UI, system-ui, sans-serif",
+        fontSize: "13px",
+        fontWeight: "600",
+        boxShadow: "0 6px 20px rgba(0,0,0,0.3)",
+        pointerEvents: "none"
+      });
+      document.body.appendChild(bannerEl);
+    }
     document.addEventListener("mouseover", onPickHover, true);
     document.addEventListener("click", onPickClick, true);
     document.addEventListener("keydown", onPickKeydown, true);
@@ -436,6 +464,20 @@
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!msg || !msg.type) return false;
+      if (msg.type === "PING") {
+        sendResponse({
+          ok: true,
+          isTop: window === window.top,
+          origin: window.location.origin,
+          pageId: detectActiveWizardPage()
+        });
+        return false;
+      }
+      if (msg.type === "CANCEL_PICK") {
+        stopPicker();
+        sendResponse({ ok: true });
+        return false;
+      }
       if (msg.type === "SYNC_MAPPINGS") {
         currentMappings = msg.mappings || { origin: "", pages: {} };
         const pageId = notifyDetectedPageIfChanged();

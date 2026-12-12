@@ -66,6 +66,19 @@ def test_stage_a_defaults_dual_mechanics_and_portal_projection() -> None:
     assert stage_a.to_portal_pages(profile)["A2"]["police_complaint_number"] == "CMP-OVERRIDE-99"
 
 
+def test_stage_a_individual_owner_splits_first_middle_last() -> None:
+    profile = OfficerProfile(agency="Lansing PD", rank="Officer", police_complaint_number="CMP-1")
+    ind = StageAData(owner_name="John Allen Smith Jr.", ownership_type="Individual")
+    assert ind.owner_first_name == "John"
+    assert ind.owner_middle_name == "Allen"
+    assert ind.owner_last_name == "Smith Jr."
+    a1 = ind.to_portal_pages(profile)["A1"]
+    assert a1["ownership_type"] == "Individual"
+    assert a1["owner_first_name"] == "John"
+    assert a1["owner_middle_name"] == "Allen"
+    assert a1["owner_last_name"] == "Smith Jr."
+
+
 def test_stage_b_inverted_public_vin_checkbox_logic() -> None:
     # Paper checkbox UNCHECKED -> Portal Has Public VIN Plate = Yes
     b_present = StageBData(public_vin_plate_missing_checked=False, public_vin="1HGCM82633A004352")

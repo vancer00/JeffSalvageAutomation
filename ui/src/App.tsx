@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   assignReceipt,
   connectHubWebSocket,
@@ -20,12 +20,16 @@ import { SidePanelBridge } from "./components/SidePanelBridge";
 import { StageAReview } from "./components/StageAReview";
 import { StageBReview } from "./components/StageBReview";
 import type {
+  CropFocusTarget,
+  ExtractionProgress,
+  FieldCropMeta,
   GpuStatus,
   HubConfig,
   HubStateSnapshot,
   InspectionCase,
   OfficerProfile,
   PortalMappings,
+  ReceiptReconciliation,
   UnassignedReceipt
 } from "./types";
 
@@ -57,19 +61,35 @@ export const App: React.FC = () => {
   const [cases, setCases] = useState<InspectionCase[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [unassignedReceipts, setUnassignedReceipts] = useState<UnassignedReceipt[]>([]);
+  const [reconciliations, setReconciliations] = useState<Record<string, ReceiptReconciliation>>({});
   const [gpuStatus, setGpuStatus] = useState<GpuStatus>("ready");
   const [profile, setProfile] = useState<OfficerProfile>(EMPTY_PROFILE);
   const [hubConfig, setHubConfig] = useState<HubConfig>(EMPTY_HUB_CONFIG);
   const [portalMappings, setPortalMappings] = useState<PortalMappings>({ origin: "", pages: {} });
   const [busy, setBusy] = useState(false);
+  const [extractionProgress, setExtractionProgress] = useState<ExtractionProgress>({
+    active: false,
+    step: "",
+    progress: 0
+  });
+  const [completionToast, setCompletionToast] = useState<string>("");
+  const toastTimerRef = useRef<number | null>(null);
+  const [focusTarget, setFocusTarget] = useState<CropFocusTarget | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
+
+  const showToast = (msg: string) => {
+    setCompletionToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setCompletionToast(""), 4500);
+  };
 
   const applySnapshot = (snap: HubStateSnapshot) => {
     setCases(snap.cases ?? []);
     setActiveCaseId(snap.active_case_id ?? snap.cases?.[0]?.case_id ?? null);
     setUnassignedReceipts(snap.unassigned_receipts ?? []);
+    if (snap.reconciliations) setReconciliations(snap.reconciliations);
     setGpuStatus(snap.gpu_status ?? "ready");
     if (snap.officer_profile) setProfile(snap.officer_profile);
     if (snap.hub_config) setHubConfig(snap.hub_config);
@@ -91,11 +111,29 @@ export const App: React.FC = () => {
           setCases((p.cases as InspectionCase[]) ?? []);
           setActiveCaseId((p.active_case_id as string | null) ?? null);
           setUnassignedReceipts((p.unassigned_receipts as UnassignedReceipt[]) ?? []);
+          if (p.reconciliations) {
+            setReconciliations(p.reconciliations as Record<string, ReceiptReconciliation>);
+          }
+        } else if (event.type === "case_extraction_progress") {
+          const isActive = p.active !== false;
+          const step = String(p.step || "Extracting document...");
+          const progress = Number(p.progress ?? 0);
+          setExtractionProgress({ active: isActive, step, progress });
+          if (!isActive) {
+            showToast("Extraction complete — case ready to review.");
+          }
         } else if (event.type === "case_updated" && p.case) {
           const updated = p.case as InspectionCase;
           setCases((prev) => prev.map((c) => (c.case_id === updated.case_id ? updated : c)));
+          if (p.reconciliation) {
+            setReconciliations((prev) => ({
+              ...prev,
+              [updated.case_id]: p.reconciliation as ReceiptReconciliation
+            }));
+          }
         } else if (event.type === "active_case_changed") {
           setActiveCaseId((p.active_case_id as string | null) ?? null);
+          setFocusTarget(null);
         } else if (event.type === "unassigned_receipts_updated") {
           setUnassignedReceipts((p.unassigned_receipts as UnassignedReceipt[]) ?? []);
         } else if (event.type === "gpu_status_changed") {
@@ -107,7 +145,9 @@ export const App: React.FC = () => {
         } else if (event.type === "session_purged") {
           setCases([]);
           setUnassignedReceipts([]);
+          setReconciliations({});
           setActiveCaseId(null);
+          setFocusTarget(null);
         }
       },
       (connected) => {
@@ -116,7 +156,10 @@ export const App: React.FC = () => {
       }
     );
 
-    return disconnect;
+    return () => {
+      disconnect();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   const activeIndex = cases.findIndex((c) => c.case_id === activeCaseId);
@@ -126,30 +169,45 @@ export const App: React.FC = () => {
   const handleUploadSingle = async (files: File[]) => {
     setBusy(true);
     setErrorBanner("");
+    setExtractionProgress({
+      active: true,
+      step: `Uploading ${files.length} PDF(s) to Local Hub & 4080 worker...`,
+      progress: 0.08
+    });
     try {
       await uploadSingleCase(files);
+      showToast(`Extracted ${files.length} file(s) — ready to review.`);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setBusy(false);
+      setExtractionProgress({ active: false, step: "", progress: 0 });
     }
   };
 
   const handleUploadBulk = async (files: File[]) => {
     setBusy(true);
     setErrorBanner("");
+    setExtractionProgress({
+      active: true,
+      step: `Batch extracting ${files.length} PDF(s) on 4080 worker...`,
+      progress: 0.08
+    });
     try {
-      await uploadBulkBatch(files);
+      const res = await uploadBulkBatch(files);
+      showToast(
+        `Batch complete: ${res.cases.length} vehicle case(s), ${res.unassigned_receipts.length} unassigned receipt(s).`
+      );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Bulk upload failed");
     } finally {
       setBusy(false);
+      setExtractionProgress({ active: false, step: "", progress: 0 });
     }
   };
 
   const handlePatchStage = async (key: "stage_a" | "stage_b", patch: Record<string, unknown>) => {
     if (!activeCase) return;
-    // Optimistic local state update for snappy typing
     setCases((prev) =>
       prev.map((c) =>
         c.case_id === activeCase.case_id
@@ -169,7 +227,10 @@ export const App: React.FC = () => {
 
   const handleStepCase = (delta: number) => {
     if (!cases.length) return;
-    const nextIdx = Math.max(0, Math.min(cases.length - 1, (activeIndex >= 0 ? activeIndex : 0) + delta));
+    const nextIdx = Math.max(
+      0,
+      Math.min(cases.length - 1, (activeIndex >= 0 ? activeIndex : 0) + delta)
+    );
     const next = cases[nextIdx];
     if (next) void selectCase(next.case_id);
   };
@@ -180,6 +241,31 @@ export const App: React.FC = () => {
     }
     await purgeSession();
   };
+
+  const handleFocusCrop =
+    mode === "desktop"
+      ? (crop: FieldCropMeta, label: string) => {
+          setFocusTarget({
+            documentId: crop.document_id,
+            pageIndex: crop.page_index,
+            bbox: crop.bbox,
+            label,
+            nonce: Date.now()
+          });
+        }
+      : undefined;
+
+  const handleJumpToDocument =
+    mode === "desktop"
+      ? (documentId: string, label: string) => {
+          setFocusTarget({
+            documentId,
+            pageIndex: 0,
+            label,
+            nonce: Date.now()
+          });
+        }
+      : undefined;
 
   const gpuPillClass =
     gpuStatus === "ready"
@@ -193,6 +279,9 @@ export const App: React.FC = () => {
       : gpuStatus === "waking"
         ? "Waking 4080..."
         : "Manual Mode";
+
+  const showExtractionBanner = busy || extractionProgress.active;
+  const pct = Math.max(8, Math.min(100, Math.round((extractionProgress.progress || 0.1) * 100)));
 
   const queueList = (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -241,7 +330,9 @@ export const App: React.FC = () => {
                 {unresolvedCount > 0 ? (
                   <span className="pill pill-waking">{unresolvedCount} flag(s)</span>
                 ) : (
-                  <span className="pill pill-ready">{c.status === "submitted" ? "Done" : "Ready"}</span>
+                  <span className="pill pill-ready">
+                    {c.status === "submitted" ? "Done" : "Ready"}
+                  </span>
                 )}
               </div>
               <div style={{ fontWeight: 600, fontSize: 12 }}>{c.display_label || c.case_id}</div>
@@ -257,7 +348,9 @@ export const App: React.FC = () => {
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
         <div>
-          <span className={`pill ${activeCase.stage === "stage_a" ? "pill-stage-a" : "pill-stage-b"}`}>
+          <span
+            className={`pill ${activeCase.stage === "stage_a" ? "pill-stage-a" : "pill-stage-b"}`}
+          >
             {activeCase.stage === "stage_a" ? "Stage A (TR-13A)" : "Stage B (TR-13B)"}
           </span>{" "}
           <strong>{activeCase.display_label}</strong>
@@ -275,8 +368,11 @@ export const App: React.FC = () => {
         <StageAReview
           caseData={activeCase}
           profile={profile}
+          reconciliation={reconciliations[activeCase.case_id] ?? null}
           activePortalPage={detectedPage}
           onPatchStageA={(patch) => void handlePatchStage("stage_a", patch)}
+          onFocusCrop={handleFocusCrop}
+          onJumpToDocument={handleJumpToDocument}
         />
       )}
 
@@ -287,6 +383,7 @@ export const App: React.FC = () => {
           hubConfig={hubConfig}
           activePortalPage={detectedPage}
           onPatchStageB={(patch) => void handlePatchStage("stage_b", patch)}
+          onFocusCrop={handleFocusCrop}
         />
       )}
     </div>
@@ -328,6 +425,38 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {showExtractionBanner && (
+        <div className="extraction-banner" role="status" aria-live="polite">
+          <div className="extraction-banner-row">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="spinner" />
+              <span>
+                {gpuStatus === "waking"
+                  ? "Waking LAN 4080 PC via Wake-on-LAN..."
+                  : extractionProgress.step || "Extracting documents on RTX 4080..."}
+              </span>
+            </div>
+            <span>{pct}%</span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${pct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {!showExtractionBanner && completionToast && (
+        <div className="toast-success" role="status">
+          <span>✓ {completionToast}</span>
+          <button
+            type="button"
+            style={{ fontSize: 10, padding: "1px 6px" }}
+            onClick={() => setCompletionToast("")}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {errorBanner && (
         <div className="flag-box flag-error" style={{ borderRadius: 0 }}>
           {errorBanner}
@@ -338,7 +467,7 @@ export const App: React.FC = () => {
         <main className="workspace-desktop">
           <section className="pane">
             <DropZones
-              busy={busy}
+              busy={showExtractionBanner}
               onUploadSingleCase={(files) => void handleUploadSingle(files)}
               onUploadBulkBatch={(files) => void handleUploadBulk(files)}
               unassignedReceipts={unassignedReceipts}
@@ -349,7 +478,11 @@ export const App: React.FC = () => {
           </section>
 
           <section className="pane">
-            <PdfViewer documents={activeCase?.documents ?? []} />
+            <PdfViewer
+              documents={activeCase?.documents ?? []}
+              focusTarget={focusTarget}
+              onClearFocus={() => setFocusTarget(null)}
+            />
           </section>
 
           <section className="pane">{reviewPanel}</section>
@@ -363,7 +496,7 @@ export const App: React.FC = () => {
             onMappingsUpdated={setPortalMappings}
           />
           <DropZones
-            busy={busy}
+            busy={showExtractionBanner}
             onUploadSingleCase={(files) => void handleUploadSingle(files)}
             onUploadBulkBatch={(files) => void handleUploadBulk(files)}
             unassignedReceipts={unassignedReceipts}
