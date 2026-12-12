@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 WM_NCLBUTTONDOWN = 0x00A1
 HTCAPTION = 2
+VK_LBUTTON = 0x01
 RESIZE_HIT_CODES: dict[str, int] = {
     "w": 10,   # HTLEFT
     "e": 11,   # HTRIGHT
@@ -187,6 +188,9 @@ class DesktopLifecycleController:
             def _run() -> None:
                 hwnd = form.Handle.ToInt32()
                 user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                # Only enter Win32 modal move/resize loop if left mouse button is STILL held down!
+                if (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0:
+                    return
                 user32.ReleaseCapture()
                 user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_code, 0)
 

@@ -34,7 +34,6 @@ CaseStatus = Literal[
 ]
 GpuStatus = Literal["ready", "waking", "busy", "offline", "manual"]
 FlagSeverity = Literal["info", "warning", "error"]
-UiTheme = Literal["light", "dark", "vscode-blue"]
 
 # Exact 14 Federal Motor Vehicle Theft Law component lines on TR-13B (4/17)
 FEDERAL_THEFT_PARTS: tuple[tuple[str, str], ...] = (

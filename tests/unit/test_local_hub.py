@@ -326,16 +326,16 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         assert recon_json["matched_count"] >= 1
         assert recon_json["rows"][0]["matched_receipt"]["source_page_index"] == 1
 
-        # Theme update in HubConfig syncs immediately over WebSocket (#32)
+        # Hub config updates broadcast hub_config_updated to both clients
         hub_cfg = client.get("/api/config/hub").json()
-        hub_cfg["ui_theme"] = "vscode-blue"
-        theme_resp = client.put("/api/config/hub", json=hub_cfg)
-        assert theme_resp.status_code == 200
-        assert theme_resp.json()["ui_theme"] == "vscode-blue"
-        ev_theme_d, _ = _next_of_type(ws_desktop, "hub_config_updated")
-        ev_theme_e, _ = _next_of_type(ws_ext, "hub_config_updated")
-        assert ev_theme_d["payload"]["hub_config"]["ui_theme"] == "vscode-blue"
-        assert ev_theme_e["payload"]["hub_config"]["ui_theme"] == "vscode-blue"
+        hub_cfg["session_retention_hours"] = 12
+        cfg_resp = client.put("/api/config/hub", json=hub_cfg)
+        assert cfg_resp.status_code == 200
+        assert cfg_resp.json()["session_retention_hours"] == 12
+        ev_cfg_d, _ = _next_of_type(ws_desktop, "hub_config_updated")
+        ev_cfg_e, _ = _next_of_type(ws_ext, "hub_config_updated")
+        assert ev_cfg_d["payload"]["hub_config"]["session_retention_hours"] == 12
+        assert ev_cfg_e["payload"]["hub_config"]["session_retention_hours"] == 12
 
         # Inline edit phone quick-paste syncs to both clients
         patch = client.patch(

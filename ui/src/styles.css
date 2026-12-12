@@ -1,5 +1,4 @@
-:root,
-:root[data-theme="light"] {
+:root {
   --bg: #f1f5f9;
   --surface: #ffffff;
   --surface-alt: #f8fafc;
@@ -64,130 +63,6 @@
   --mono: "Cascadia Code", Consolas, "Courier New", monospace;
 }
 
-:root[data-theme="dark"] {
-  --bg: #111318;
-  --surface: #181b22;
-  --surface-alt: #1f242e;
-  --input-bg: #13161c;
-  --border: #343b4a;
-  --border-light: #262c38;
-  --border-hover: #525d73;
-  --text: #e5e7eb;
-  --muted: #9ca3af;
-  --primary: #3b82f6;
-  --primary-hover: #2563eb;
-  --primary-soft: rgba(59, 130, 246, 0.2);
-  --primary-border: #3b82f6;
-  --success: #4ade80;
-  --success-soft: rgba(34, 197, 94, 0.16);
-  --success-border: rgba(74, 222, 128, 0.45);
-  --warning: #fbbf24;
-  --warning-soft: rgba(245, 158, 11, 0.16);
-  --warning-border: rgba(251, 191, 36, 0.45);
-  --danger: #f87171;
-  --danger-soft: rgba(239, 68, 68, 0.18);
-  --danger-border: rgba(248, 113, 113, 0.45);
-  --danger-hover: rgba(239, 68, 68, 0.3);
-  --stage-b-bg: rgba(167, 139, 250, 0.2);
-  --stage-b-fg: #c4b5fd;
-  --topbar-bg: #161920;
-  --topbar-text: #f3f4f6;
-  --topbar-muted: #9ca3af;
-  --topbar-border: #2a303d;
-  --win-ctrl-group-bg: #232834;
-  --win-ctrl-border: #4b5568;
-  --win-ctrl-fg: #f3f4f6;
-  --win-ctrl-btn-bg: #2c3342;
-  --win-ctrl-hover-bg: #3b82f6;
-  --win-ctrl-hover-fg: #ffffff;
-  --win-close-bg: rgba(239, 68, 68, 0.22);
-  --win-close-fg: #fca5a5;
-  --win-close-hover-bg: #dc2626;
-  --win-close-hover-fg: #ffffff;
-  --queue-active-bg: rgba(59, 130, 246, 0.16);
-  --sidepanel-bg: #1c2433;
-  --sidepanel-border: #334a6d;
-  --pdf-backdrop: #0b0d11;
-  --pdf-badge: #cbd5e1;
-  --flagged-err-bg: rgba(239, 68, 68, 0.12);
-  --flagged-err-border: rgba(248, 113, 113, 0.55);
-  --flagged-warn-bg: rgba(245, 158, 11, 0.12);
-  --flagged-warn-border: rgba(251, 191, 36, 0.5);
-  --recon-matched-bg: rgba(34, 197, 94, 0.11);
-  --recon-missing-bg: rgba(245, 158, 11, 0.11);
-  --recon-verified-bg: rgba(59, 130, 246, 0.14);
-  --note-badge-bg: rgba(59, 130, 246, 0.24);
-  --note-badge-fg: #bfdbfe;
-  --note-badge-border: rgba(96, 165, 250, 0.5);
-  --extraction-bg: #172554;
-  --extraction-border: #3b82f6;
-  --extraction-fill: #60a5fa;
-  --scrollbar-track: #14171e;
-  --scrollbar-thumb: #374151;
-}
-
-:root[data-theme="vscode-blue"] {
-  --bg: #0d1926;
-  --surface: #122234;
-  --surface-alt: #172b42;
-  --input-bg: #0e1c2b;
-  --border: #2a496b;
-  --border-light: #1e3854;
-  --border-hover: #3f6b99;
-  --text: #dceaf7;
-  --muted: #8fb0d1;
-  --primary: #38bdf8;
-  --primary-hover: #0ea5e9;
-  --primary-soft: rgba(56, 189, 248, 0.18);
-  --primary-border: rgba(56, 189, 248, 0.55);
-  --success: #4ade80;
-  --success-soft: rgba(74, 222, 128, 0.15);
-  --success-border: rgba(74, 222, 128, 0.42);
-  --warning: #fcd34d;
-  --warning-soft: rgba(251, 191, 36, 0.15);
-  --warning-border: rgba(252, 211, 77, 0.42);
-  --danger: #fca5a5;
-  --danger-soft: rgba(248, 113, 113, 0.18);
-  --danger-border: rgba(248, 113, 113, 0.48);
-  --danger-hover: rgba(239, 68, 68, 0.3);
-  --stage-b-bg: rgba(167, 139, 250, 0.2);
-  --stage-b-fg: #d8b4fe;
-  --topbar-bg: #0f2033;
-  --topbar-text: #e6f2ff;
-  --topbar-muted: #8fb0d1;
-  --topbar-border: #214060;
-  --win-ctrl-group-bg: #17304a;
-  --win-ctrl-border: #3a6a99;
-  --win-ctrl-fg: #e6f2ff;
-  --win-ctrl-btn-bg: #1e3d5c;
-  --win-ctrl-hover-bg: #0284c7;
-  --win-ctrl-hover-fg: #ffffff;
-  --win-close-bg: rgba(239, 68, 68, 0.22);
-  --win-close-fg: #fecaca;
-  --win-close-hover-bg: #dc2626;
-  --win-close-hover-fg: #ffffff;
-  --queue-active-bg: rgba(56, 189, 248, 0.16);
-  --sidepanel-bg: #152a42;
-  --sidepanel-border: #2f5b87;
-  --pdf-backdrop: #09131e;
-  --pdf-badge: #bad4ed;
-  --flagged-err-bg: rgba(239, 68, 68, 0.14);
-  --flagged-err-border: rgba(248, 113, 113, 0.55);
-  --flagged-warn-bg: rgba(245, 158, 11, 0.13);
-  --flagged-warn-border: rgba(252, 211, 77, 0.5);
-  --recon-matched-bg: rgba(74, 222, 128, 0.11);
-  --recon-missing-bg: rgba(251, 191, 36, 0.11);
-  --recon-verified-bg: rgba(56, 189, 248, 0.14);
-  --note-badge-bg: rgba(56, 189, 248, 0.22);
-  --note-badge-fg: #bae6fd;
-  --note-badge-border: rgba(56, 189, 248, 0.52);
-  --extraction-bg: #0c2d4d;
-  --extraction-border: #38bdf8;
-  --extraction-fill: #38bdf8;
-  --scrollbar-track: #0d1926;
-  --scrollbar-thumb: #27486b;
-}
-
 * {
   box-sizing: border-box;
 }
@@ -245,10 +120,6 @@ button.primary {
   background: var(--primary);
   color: #ffffff;
   border-color: var(--primary);
-}
-
-:root[data-theme="vscode-blue"] button.primary {
-  color: #06131f;
 }
 
 button.primary:hover:not(:disabled) {
@@ -319,7 +190,7 @@ textarea:focus {
   background: var(--bg);
 }
 
-/* Integrated frameless custom title bar (#27, #31, #32) */
+/* Integrated frameless custom title bar (#27, #31) */
 .topbar {
   display: flex;
   align-items: center;
@@ -367,15 +238,6 @@ textarea:focus {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.theme-select {
-  width: auto;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 7px;
-  border-radius: 6px;
-  cursor: pointer;
 }
 
 /* Highlighted top-right window controls group (#27) */
@@ -670,10 +532,6 @@ textarea:focus {
   border-color: var(--primary);
 }
 
-:root[data-theme="vscode-blue"] .tab-btn.active {
-  color: #06131f;
-}
-
 .field-group {
   display: flex;
   flex-direction: column;
@@ -947,39 +805,6 @@ textarea:focus {
   line-height: 1.45;
   color: var(--text);
   white-space: pre-wrap;
-}
-
-/* Theme visual selector cards in Settings (#32) */
-.theme-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-}
-
-.theme-swatch-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 8px;
-  border-radius: 8px;
-  border: 2px solid var(--border-light);
-  background: var(--surface);
-  text-align: left;
-}
-
-.theme-swatch-btn.active {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--primary-soft);
-}
-
-.theme-swatch-bar {
-  width: 100%;
-  height: 22px;
-  border-radius: 4px;
-  display: flex;
-  overflow: hidden;
-  border: 1px solid rgba(128, 128, 128, 0.3);
 }
 
 .modal-backdrop {

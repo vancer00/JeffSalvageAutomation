@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JeffAutomation — Michigan Salvage Inspection Side Panel",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "100% local Chrome/Edge Side Panel synced with JeffAutomation Local Hub (127.0.0.1:47821). Safe human-in-the-loop wizard filler — never auto-submits.",
   "icons": {
     "16": "icons/icon-16.png",

@@ -36,7 +36,6 @@ import type {
   OfficerProfile,
   PortalMappings,
   ReceiptReconciliation,
-  UiTheme,
   UnassignedReceipt
 } from "./types";
 
@@ -62,8 +61,7 @@ const EMPTY_HUB_CONFIG: HubConfig = {
     records_inspection_date: "DD-MM-YYYY",
     physical_inspection_date: "DD-MM-YYYY",
     lein_ncic_check_date: "DD-MM-YYYY"
-  },
-  ui_theme: "light"
+  }
 };
 
 const RESIZE_EDGES = ["n", "s", "w", "e", "nw", "ne", "sw", "se"] as const;
@@ -99,7 +97,6 @@ export const App: React.FC = () => {
   const [gpuStatus, setGpuStatus] = useState<GpuStatus>("offline");
   const [profile, setProfile] = useState<OfficerProfile>(EMPTY_PROFILE);
   const [hubConfig, setHubConfig] = useState<HubConfig>(EMPTY_HUB_CONFIG);
-  const [previewTheme, setPreviewTheme] = useState<UiTheme | null>(null);
   const [portalMappings, setPortalMappings] = useState<PortalMappings>({ origin: "", pages: {} });
   const [busy, setBusy] = useState(false);
   const [extractionProgress, setExtractionProgress] = useState<ExtractionProgress>({
@@ -109,18 +106,13 @@ export const App: React.FC = () => {
   });
   const [completionToast, setCompletionToast] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
+  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [focusTarget, setFocusTarget] = useState<CropFocusTarget | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [forceMappingMode, setForceMappingMode] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [windowMaximized, setWindowMaximized] = useState(false);
-
-  const activeTheme: UiTheme = previewTheme ?? hubConfig.ui_theme ?? "light";
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = activeTheme;
-  }, [activeTheme]);
 
   const showToast = (msg: string) => {
     setCompletionToast(msg);
@@ -191,7 +183,6 @@ export const App: React.FC = () => {
           setProfile(p.officer_profile as OfficerProfile);
         } else if (event.type === "hub_config_updated" && p.hub_config) {
           setHubConfig({ ...EMPTY_HUB_CONFIG, ...(p.hub_config as HubConfig) });
-          setPreviewTheme(null);
         } else if (event.type === "mappings_updated" && p.portal_mappings) {
           setPortalMappings(p.portal_mappings as PortalMappings);
         } else if (event.type === "session_purged") {
@@ -217,18 +208,6 @@ export const App: React.FC = () => {
   const activeIndex = cases.findIndex((c) => c.case_id === activeCaseId);
   const activeCase = activeIndex >= 0 ? cases[activeIndex] : (cases[0] ?? null);
   const stageACases = useMemo(() => cases.filter((c) => c.stage === "stage_a"), [cases]);
-
-  const handleQuickThemeChange = async (nextTheme: UiTheme) => {
-    const nextCfg: HubConfig = { ...hubConfig, ui_theme: nextTheme };
-    setHubConfig(nextCfg);
-    setPreviewTheme(null);
-    try {
-      const saved = await saveHubConfig(nextCfg);
-      setHubConfig({ ...EMPTY_HUB_CONFIG, ...saved });
-    } catch {
-      // Keep optimistic theme applied locally
-    }
-  };
 
   const handleToggleMaximize = async () => {
     try {
@@ -502,13 +481,32 @@ export const App: React.FC = () => {
 
       <header className="topbar">
         <div
-          className={`topbar-drag-area ${mode === "desktop" ? "pywebview-drag-region" : ""}`}
+          className="topbar-drag-area"
           onMouseDown={(e) => {
             if (mode === "desktop" && e.button === 0 && e.detail === 1) {
+              dragOriginRef.current = { x: e.clientX, y: e.clientY };
+            }
+          }}
+          onMouseMove={(e) => {
+            const origin = dragOriginRef.current;
+            if (!origin || mode !== "desktop") return;
+            if ((e.buttons & 1) === 0) {
+              dragOriginRef.current = null;
+              return;
+            }
+            if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) >= 4) {
+              dragOriginRef.current = null;
               void startDesktopWindowDrag();
             }
           }}
+          onMouseUp={() => {
+            dragOriginRef.current = null;
+          }}
+          onMouseLeave={() => {
+            dragOriginRef.current = null;
+          }}
           onDoubleClick={() => {
+            dragOriginRef.current = null;
             if (mode === "desktop") void handleToggleMaximize();
           }}
         >
@@ -533,17 +531,6 @@ export const App: React.FC = () => {
               {wsConnected ? "Hub Synced" : "Reconnecting..."}
             </span>
           )}
-          <select
-            className="theme-select"
-            aria-label="Theme"
-            title="Switch app theme"
-            value={activeTheme}
-            onChange={(e) => void handleQuickThemeChange(e.target.value as UiTheme)}
-          >
-            <option value="light">Light</option>
-            <option value="dark">Dark</option>
-            <option value="vscode-blue">Chill Blue</option>
-          </select>
           <button type="button" onClick={() => setShowSettings(true)}>
             {mode === "desktop" ? "Officer Profile" : "Settings"}
           </button>
@@ -683,7 +670,6 @@ export const App: React.FC = () => {
           profile={profile}
           hubConfig={hubConfig}
           isSidePanel={mode === "sidepanel"}
-          onPreviewTheme={setPreviewTheme}
           onOpenPortalMapping={() => setForceMappingMode(true)}
           onSaveProfile={async (next) => {
             const saved = await saveOfficerProfile(next);
@@ -692,10 +678,8 @@ export const App: React.FC = () => {
           onSaveHubConfig={async (next) => {
             const saved = await saveHubConfig(next);
             setHubConfig({ ...EMPTY_HUB_CONFIG, ...saved });
-            setPreviewTheme(null);
           }}
           onClose={() => {
-            setPreviewTheme(null);
             setShowSettings(false);
           }}
         />

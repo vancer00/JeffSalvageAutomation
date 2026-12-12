@@ -9,7 +9,6 @@ export type CaseStatus =
   | "submitted"
   | "manual_fallback";
 export type GpuStatus = "ready" | "waking" | "busy" | "offline" | "manual";
-export type UiTheme = "light" | "dark" | "vscode-blue";
 
 export interface OfficerProfile {
   agency: string;
@@ -27,7 +26,6 @@ export interface HubConfig {
   worker_broadcast_ip: string;
   session_retention_hours: number;
   date_formats: Record<string, DateFormat>;
-  ui_theme?: UiTheme;
 }
 
 export interface AddressData {

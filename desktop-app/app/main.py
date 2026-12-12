@@ -139,14 +139,6 @@ def main() -> int:
     tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
     tray_thread.start()
 
-    theme_bg_map = {
-        "light": "#f1f5f9",
-        "dark": "#111318",
-        "vscode-blue": "#0d1926",
-    }
-    saved_theme = getattr(store.load_hub_config(), "ui_theme", "light")
-    initial_bg = theme_bg_map.get(saved_theme, "#f1f5f9")
-
     window = webview.create_window(
         "JeffAutomation",
         url=f"{HUB_URL}/?mode=desktop",
@@ -156,7 +148,7 @@ def main() -> int:
         frameless=True,
         easy_drag=False,
         shadow=True,
-        background_color=initial_bg,
+        background_color="#f1f5f9",
     )
     controller.attach_window(window)
     window.events.closing += controller.handle_window_closing
