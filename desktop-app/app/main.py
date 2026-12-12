@@ -114,6 +114,7 @@ def main() -> int:
         shutdown_server_callback=_shutdown_server,
     )
     hub_app.state.on_focus_window = controller.show_window
+    hub_app.state.window_controller = controller
 
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
@@ -138,15 +139,30 @@ def main() -> int:
     tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
     tray_thread.start()
 
+    theme_bg_map = {
+        "light": "#f1f5f9",
+        "dark": "#111318",
+        "vscode-blue": "#0d1926",
+    }
+    saved_theme = getattr(store.load_hub_config(), "ui_theme", "light")
+    initial_bg = theme_bg_map.get(saved_theme, "#f1f5f9")
+
     window = webview.create_window(
-        "JeffAutomation — Michigan Salvage Inspection Assistant",
+        "JeffAutomation",
         url=f"{HUB_URL}/?mode=desktop",
         width=1360,
         height=860,
         min_size=(960, 620),
+        frameless=True,
+        easy_drag=False,
+        shadow=True,
+        background_color=initial_bg,
     )
     controller.attach_window(window)
     window.events.closing += controller.handle_window_closing
+    window.events.shown += controller.configure_native_window
+    window.events.maximized += controller.handle_window_maximized
+    window.events.restored += controller.handle_window_restored
 
     webview.start(gui="edgechromium")
     return 0

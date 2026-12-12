@@ -134,6 +134,61 @@ export async function savePortalMappings(mappings: PortalMappings): Promise<Port
   });
 }
 
+export async function fetchWindowState(): Promise<{
+  desktop_controls: boolean;
+  maximized: boolean;
+}> {
+  return apiJson("/api/window/state");
+}
+
+export async function minimizeDesktopWindow(): Promise<void> {
+  await apiJson("/api/window/minimize", { method: "POST" });
+}
+
+export async function toggleMaximizeDesktopWindow(): Promise<{ maximized: boolean }> {
+  return apiJson("/api/window/toggle-maximize", { method: "POST" });
+}
+
+export async function closeDesktopWindow(): Promise<void> {
+  await apiJson("/api/window/close", { method: "POST" });
+}
+
+export async function startDesktopWindowDrag(): Promise<void> {
+  await fetch(`${getHubOrigin()}/api/window/start-drag`, { method: "POST" }).catch(() => {});
+}
+
+export async function startDesktopWindowResize(edge: string): Promise<void> {
+  await fetch(`${getHubOrigin()}/api/window/start-resize?edge=${encodeURIComponent(edge)}`, {
+    method: "POST"
+  }).catch(() => {});
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function connectHubWebSocket(
   onMessage: (event: { type: string; payload: Record<string, unknown> }) => void,
   onStatusChange: (connected: boolean) => void

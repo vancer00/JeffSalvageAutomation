@@ -1,9 +1,12 @@
 import React, { useState } from "react";
-import type { DateFormat, HubConfig, OfficerProfile } from "../types";
+import type { DateFormat, HubConfig, OfficerProfile, UiTheme } from "../types";
 
 interface OfficerProfileModalProps {
   profile: OfficerProfile;
   hubConfig: HubConfig;
+  isSidePanel?: boolean;
+  onPreviewTheme?: (theme: UiTheme) => void;
+  onOpenPortalMapping?: () => void;
   onSaveProfile: (profile: OfficerProfile) => Promise<void>;
   onSaveHubConfig: (config: HubConfig) => Promise<void>;
   onClose: () => void;
@@ -11,16 +14,38 @@ interface OfficerProfileModalProps {
 
 const DATE_FORMAT_OPTIONS: DateFormat[] = ["DD-MM-YYYY", "MM/DD/YYYY", "MM-DD-YYYY", "YYYY-MM-DD"];
 
+const THEME_OPTIONS: Array<{
+  id: UiTheme;
+  label: string;
+  desc: string;
+  colors: [string, string, string];
+}> = [
+  { id: "light", label: "Light", desc: "Crisp daylight default", colors: ["#f1f5f9", "#ffffff", "#1d4ed8"] },
+  { id: "dark", label: "Dark", desc: "Low-glare charcoal", colors: ["#111318", "#1f242e", "#3b82f6"] },
+  { id: "vscode-blue", label: "Chill Blue", desc: "VS Code ocean slate", colors: ["#0d1926", "#172b42", "#38bdf8"] }
+];
+
 export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
   profile,
   hubConfig,
+  isSidePanel = false,
+  onPreviewTheme,
+  onOpenPortalMapping,
   onSaveProfile,
   onSaveHubConfig,
   onClose
 }) => {
   const [draftProfile, setDraftProfile] = useState<OfficerProfile>(profile);
-  const [draftHub, setDraftHub] = useState<HubConfig>(hubConfig);
+  const [draftHub, setDraftHub] = useState<HubConfig>({
+    ...hubConfig,
+    ui_theme: hubConfig.ui_theme ?? "light"
+  });
   const [saving, setSaving] = useState(false);
+
+  const handleClose = () => {
+    onPreviewTheme?.(hubConfig.ui_theme ?? "light");
+    onClose();
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -35,14 +60,65 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleClose}>
       <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h3 style={{ margin: 0 }}>Officer Profile &amp; LAN 4080 Settings</h3>
-          <button type="button" onClick={onClose}>
+          <h3 style={{ margin: 0 }}>Officer Profile &amp; Settings</h3>
+          <button type="button" onClick={handleClose}>
             Close
           </button>
         </div>
+
+        <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <strong>Appearance Theme (Synced Across App &amp; Extension)</strong>
+          <div className="theme-grid">
+            {THEME_OPTIONS.map((t) => {
+              const active = (draftHub.ui_theme ?? "light") === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`theme-swatch-btn ${active ? "active" : ""}`}
+                  onClick={() => {
+                    setDraftHub({ ...draftHub, ui_theme: t.id });
+                    onPreviewTheme?.(t.id);
+                  }}
+                >
+                  <div className="theme-swatch-bar">
+                    <span style={{ flex: 1, background: t.colors[0] }} />
+                    <span style={{ flex: 1, background: t.colors[1] }} />
+                    <span style={{ flex: 1, background: t.colors[2] }} />
+                  </div>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{t.label}</div>
+                  <div className="muted" style={{ fontSize: 10 }}>
+                    {t.desc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {isSidePanel && onOpenPortalMapping && (
+          <div
+            className="card card-alt"
+            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+          >
+            <div>
+              <strong>State Portal Field Mapping</strong>
+              <div className="muted">Reopen point-and-click field picker or import/export JSON.</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                handleClose();
+                onOpenPortalMapping();
+              }}
+            >
+              Remap Fields
+            </button>
+          </div>
+        )}
 
         <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <strong>Officer Static Defaults (Saved Locally Across Shifts)</strong>
@@ -172,7 +248,7 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" onClick={onClose}>
+          <button type="button" onClick={handleClose}>
             Cancel
           </button>
           <button type="submit" className="primary" disabled={saving}>

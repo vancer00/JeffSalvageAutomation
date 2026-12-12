@@ -10,6 +10,8 @@ ROOT = Path(SPECPATH).resolve()
 datas = [
     (str(ROOT / "forms" / "tr13a_0826.json"), "forms"),
     (str(ROOT / "forms" / "tr13b_0417.json"), "forms"),
+    (str(ROOT / "assets" / "app-icon.ico"), "assets"),
+    (str(ROOT / "assets" / "app-icon.png"), "assets"),
     (str(ROOT / "local-hub" / "app"), "local-hub/app"),
     (str(ROOT / "ui" / "dist"), "ui/dist"),
 ]
@@ -85,6 +87,7 @@ exe = EXE(
     a.datas,
     [],
     name="JeffAutomation",
+    icon=str(ROOT / "assets" / "app-icon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

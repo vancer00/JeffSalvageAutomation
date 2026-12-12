@@ -91,7 +91,7 @@ export const DropZones: React.FC<DropZonesProps> = ({
       {busy && (
         <div
           style={{
-            background: "#1e3a8a",
+            background: "var(--extraction-bg)",
             color: "#ffffff",
             borderRadius: 6,
             padding: "8px 10px",
@@ -103,7 +103,7 @@ export const DropZones: React.FC<DropZonesProps> = ({
           }}
         >
           <span className="spinner" />
-          <span>Processing PDFs on 4080 — please wait...</span>
+          <span>Processing PDFs on server — please wait...</span>
         </div>
       )}
 

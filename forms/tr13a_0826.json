@@ -2,54 +2,254 @@
   "form_id": "TR-13A",
   "revision": "08/26",
   "page_count": 3,
-  "notes": "Normalized (x1, y1, x2, y2) crop boxes measured from Michigan TR-13A (Rev. 08/26) with reference ink content_boxes for scanner auto-registration and generous lower y2 padding to capture handwriting on/below lines.",
+  "notes": "Exact AcroForm-calibrated crop boxes for Michigan TR-13A (Rev. 08/26) with PyMuPDF label anchors, internal Part 1/Part 2 gray-banner landmarks, and generous lower y2 padding to capture handwriting cleanly below labels (#29).",
   "content_boxes": {
     "0": [0.0588, 0.0455, 0.9412, 0.9552],
     "1": [0.0580, 0.0505, 0.9420, 0.9552],
     "2": [0.0515, 0.0505, 0.9485, 0.9552]
   },
+  "gray_banner_centers": {
+    "0": [0.2900, 0.5044]
+  },
   "pages": {
     "0": {
-      "owner_name_and_dln": {"bbox": [0.050, 0.302, 0.712, 0.362], "label": "Owner's name and DLN/PID"},
-      "title_number": {"bbox": [0.708, 0.302, 0.950, 0.362], "label": "Current title number"},
-      "owner_street": {"bbox": [0.050, 0.344, 0.568, 0.402], "label": "Owner's address (street)"},
-      "owner_city": {"bbox": [0.562, 0.344, 0.950, 0.402], "label": "City"},
-      "owner_state": {"bbox": [0.050, 0.386, 0.124, 0.444], "label": "State"},
-      "owner_zip": {"bbox": [0.116, 0.386, 0.246, 0.444], "label": "ZIP code"},
-      "vin": {"bbox": [0.238, 0.386, 0.524, 0.444], "label": "Vehicle identification number"},
-      "year": {"bbox": [0.516, 0.386, 0.588, 0.444], "label": "Year"},
-      "make": {"bbox": [0.583, 0.386, 0.774, 0.444], "label": "Make"},
-      "model": {"bbox": [0.768, 0.386, 0.950, 0.444], "label": "Model"},
-      "vehicle_color": {"bbox": [0.050, 0.427, 0.446, 0.484], "label": "Vehicle color (top/bottom)"},
-      "dealer_number": {"bbox": [0.438, 0.427, 0.950, 0.484], "label": "Dealer number (if applicable)"},
-      "failed_previous_inspection": {"bbox": [0.050, 0.468, 0.950, 0.506], "label": "Failed previous salvage inspection"},
-      "repairs_explanation": {"bbox": [0.050, 0.522, 0.950, 0.720], "label": "Part 2: Repairs conducted"},
-      "repairer_printed_name": {"bbox": [0.050, 0.710, 0.602, 0.764], "label": "Printed name of person responsible for repairs"},
-      "date_repairs_completed": {"bbox": [0.596, 0.710, 0.950, 0.764], "label": "Date repairs completed"}
+      "owner_name_and_dln": {
+        "bbox": [0.050, 0.304, 0.712, 0.354],
+        "label": "Owner's name and DLN/PID",
+        "anchor_phrases": ["owner's name and driver", "owner’s name and driver", "owner's name", "owner’s name"],
+        "anchor_x_range": [0.0, 0.65],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "title_number": {
+        "bbox": [0.708, 0.304, 0.950, 0.354],
+        "label": "Current title number",
+        "anchor_phrases": ["current title number", "title number"],
+        "anchor_x_range": [0.55, 1.0],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "owner_street": {
+        "bbox": [0.050, 0.345, 0.568, 0.395],
+        "label": "Owner's address (street)",
+        "anchor_phrases": ["owner's address", "owner’s address", "address (street)"],
+        "anchor_x_range": [0.0, 0.55],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "owner_city": {
+        "bbox": [0.562, 0.345, 0.950, 0.395],
+        "label": "City",
+        "anchor_phrases": ["city:"],
+        "anchor_x_range": [0.45, 0.80],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "owner_state": {
+        "bbox": [0.050, 0.386, 0.124, 0.437],
+        "label": "State",
+        "anchor_phrases": ["state:"],
+        "anchor_x_range": [0.0, 0.25],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "owner_zip": {
+        "bbox": [0.116, 0.386, 0.246, 0.437],
+        "label": "ZIP code",
+        "anchor_phrases": ["zip code", "zip:"],
+        "anchor_x_range": [0.08, 0.35],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "vin": {
+        "bbox": [0.238, 0.386, 0.524, 0.437],
+        "label": "Vehicle identification number",
+        "anchor_phrases": ["vehicle identification number"],
+        "anchor_x_range": [0.15, 0.65],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "year": {
+        "bbox": [0.516, 0.386, 0.588, 0.437],
+        "label": "Year",
+        "anchor_phrases": ["year:"],
+        "anchor_x_range": [0.40, 0.70],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "make": {
+        "bbox": [0.583, 0.386, 0.774, 0.437],
+        "label": "Make",
+        "anchor_phrases": ["make:"],
+        "anchor_x_range": [0.50, 0.80],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "model": {
+        "bbox": [0.768, 0.386, 0.950, 0.437],
+        "label": "Model",
+        "anchor_phrases": ["model:"],
+        "anchor_x_range": [0.65, 1.0],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "vehicle_color": {
+        "bbox": [0.050, 0.428, 0.446, 0.478],
+        "label": "Vehicle color (top/bottom)",
+        "anchor_phrases": ["vehicle color"],
+        "anchor_x_range": [0.0, 0.45],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "dealer_number": {
+        "bbox": [0.438, 0.428, 0.950, 0.478],
+        "label": "Dealer number (if applicable)",
+        "anchor_phrases": ["dealer number"],
+        "anchor_x_range": [0.35, 0.90],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "failed_previous_inspection": {
+        "bbox": [0.050, 0.470, 0.950, 0.502],
+        "label": "Failed previous salvage inspection",
+        "anchor_phrases": ["failed a previous salvage"],
+        "anchor_x_range": [0.0, 0.70],
+        "value_below": 0.014,
+        "pad_top": 0.005
+      },
+      "repairs_explanation": {
+        "bbox": [0.050, 0.522, 0.950, 0.714],
+        "label": "Part 2: Repairs conducted",
+        "anchor_phrases": ["explain the repairs conducted"],
+        "anchor_x_range": [0.0, 0.65],
+        "value_below": 0.174,
+        "pad_top": 0.004
+      },
+      "repairer_printed_name": {
+        "bbox": [0.050, 0.708, 0.602, 0.758],
+        "label": "Printed name of person responsible for repairs",
+        "anchor_phrases": ["printed name of person responsible"],
+        "anchor_x_range": [0.0, 0.60],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "date_repairs_completed": {
+        "bbox": [0.596, 0.708, 0.950, 0.758],
+        "label": "Date repairs completed",
+        "anchor_phrases": ["date repairs completed"],
+        "anchor_x_range": [0.50, 0.95],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      }
     },
     "1": {
-      "major_parts_table": {"bbox": [0.050, 0.216, 0.950, 0.884], "label": "Part 3: Major component parts table"},
-      "major_part_row_1": {"bbox": [0.052, 0.244, 0.948, 0.334], "label": "Major part row 1"},
-      "major_part_row_2": {"bbox": [0.052, 0.322, 0.948, 0.412], "label": "Major part row 2"},
-      "major_part_row_3": {"bbox": [0.052, 0.400, 0.948, 0.490], "label": "Major part row 3"},
-      "major_part_row_4": {"bbox": [0.052, 0.478, 0.948, 0.568], "label": "Major part row 4"},
-      "major_part_row_5": {"bbox": [0.052, 0.556, 0.948, 0.646], "label": "Major part row 5"},
-      "major_part_row_6": {"bbox": [0.052, 0.634, 0.948, 0.724], "label": "Major part row 6"},
-      "major_part_row_7": {"bbox": [0.052, 0.712, 0.948, 0.802], "label": "Major part row 7"},
-      "major_part_row_8": {"bbox": [0.052, 0.789, 0.948, 0.880], "label": "Major part row 8"}
+      "major_parts_table": {"bbox": [0.050, 0.216, 0.950, 0.880], "label": "Part 3: Major component parts table"},
+      "major_part_row_1": {"bbox": [0.052, 0.246, 0.948, 0.330], "label": "Major part row 1"},
+      "major_part_row_2": {"bbox": [0.052, 0.324, 0.948, 0.408], "label": "Major part row 2"},
+      "major_part_row_3": {"bbox": [0.052, 0.402, 0.948, 0.486], "label": "Major part row 3"},
+      "major_part_row_4": {"bbox": [0.052, 0.480, 0.948, 0.564], "label": "Major part row 4"},
+      "major_part_row_5": {"bbox": [0.052, 0.558, 0.948, 0.642], "label": "Major part row 5"},
+      "major_part_row_6": {"bbox": [0.052, 0.636, 0.948, 0.720], "label": "Major part row 6"},
+      "major_part_row_7": {"bbox": [0.052, 0.714, 0.948, 0.798], "label": "Major part row 7"},
+      "major_part_row_8": {"bbox": [0.052, 0.791, 0.948, 0.876], "label": "Major part row 8"}
     },
     "2": {
-      "mechanic_page3_vin": {"bbox": [0.050, 0.220, 0.380, 0.278], "label": "Part 4 Vehicle identification number"},
-      "mechanic_vehicle_specs": {"bbox": [0.050, 0.262, 0.950, 0.318], "label": "Part 4 Year/Make/Model/Body/Color"},
-      "mechanic_1_name": {"bbox": [0.050, 0.344, 0.338, 0.404], "label": "Mechanic 1 printed name"},
-      "mechanic_1_cert_number": {"bbox": [0.336, 0.344, 0.580, 0.404], "label": "Mechanic 1 certificate number"},
-      "mechanic_1_expiration": {"bbox": [0.576, 0.334, 0.716, 0.404], "label": "Mechanic 1 cert expiration"},
-      "mechanic_1_facility": {"bbox": [0.712, 0.334, 0.950, 0.404], "label": "Mechanic 1 repair facility #"},
-      "mechanic_2_name": {"bbox": [0.050, 0.398, 0.338, 0.458], "label": "Mechanic 2 printed name"},
-      "mechanic_2_cert_number": {"bbox": [0.336, 0.398, 0.580, 0.458], "label": "Mechanic 2 certificate number"},
-      "mechanic_2_expiration": {"bbox": [0.576, 0.390, 0.716, 0.458], "label": "Mechanic 2 cert expiration"},
-      "mechanic_2_facility": {"bbox": [0.712, 0.390, 0.950, 0.458], "label": "Mechanic 2 repair facility #"},
-      "part4_repairs_inspected": {"bbox": [0.050, 0.628, 0.950, 0.834], "label": "Part 4: Repairs inspected"}
+      "mechanic_page3_vin": {
+        "bbox": [0.050, 0.222, 0.365, 0.272],
+        "label": "Part 4 Vehicle identification number",
+        "anchor_phrases": ["vehicle identification number"],
+        "anchor_x_range": [0.0, 0.45],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "mechanic_vehicle_specs": {
+        "bbox": [0.050, 0.264, 0.950, 0.314],
+        "label": "Part 4 Year/Make/Model/Body/Color",
+        "anchor_phrases": ["body style:"],
+        "anchor_x_range": [0.35, 0.75],
+        "value_below": 0.027,
+        "pad_top": 0.004
+      },
+      "mechanic_1_name": {
+        "bbox": [0.050, 0.346, 0.338, 0.398],
+        "label": "Mechanic 1 printed name",
+        "anchor_phrases": ["mechanic printed name"],
+        "anchor_x_range": [0.0, 0.35],
+        "anchor_occurrence": 0,
+        "value_below": 0.034,
+        "pad_top": 0.004
+      },
+      "mechanic_1_cert_number": {
+        "bbox": [0.336, 0.346, 0.580, 0.398],
+        "label": "Mechanic 1 certificate number",
+        "anchor_phrases": ["mechanic certificate number"],
+        "anchor_x_range": [0.25, 0.65],
+        "anchor_occurrence": 0,
+        "value_below": 0.034,
+        "pad_top": 0.004
+      },
+      "mechanic_1_expiration": {
+        "bbox": [0.576, 0.336, 0.716, 0.398],
+        "label": "Mechanic 1 cert expiration",
+        "anchor_phrases": ["expiration date:"],
+        "anchor_x_range": [0.50, 0.76],
+        "anchor_occurrence": 0,
+        "value_below": 0.034,
+        "pad_top": 0.016
+      },
+      "mechanic_1_facility": {
+        "bbox": [0.712, 0.336, 0.950, 0.398],
+        "label": "Mechanic 1 repair facility #",
+        "anchor_phrases": ["where inspection occurred"],
+        "anchor_x_range": [0.65, 1.0],
+        "anchor_occurrence": 0,
+        "value_below": 0.034,
+        "pad_top": 0.016
+      },
+      "mechanic_2_name": {
+        "bbox": [0.050, 0.401, 0.338, 0.453],
+        "label": "Mechanic 2 printed name",
+        "anchor_phrases": ["mechanic printed name"],
+        "anchor_x_range": [0.0, 0.35],
+        "anchor_occurrence": 1,
+        "value_below": 0.034,
+        "pad_top": 0.004
+      },
+      "mechanic_2_cert_number": {
+        "bbox": [0.336, 0.401, 0.580, 0.453],
+        "label": "Mechanic 2 certificate number",
+        "anchor_phrases": ["mechanic certificate number"],
+        "anchor_x_range": [0.25, 0.65],
+        "anchor_occurrence": 1,
+        "value_below": 0.034,
+        "pad_top": 0.004
+      },
+      "mechanic_2_expiration": {
+        "bbox": [0.576, 0.391, 0.716, 0.453],
+        "label": "Mechanic 2 cert expiration",
+        "anchor_phrases": ["expiration date:"],
+        "anchor_x_range": [0.50, 0.76],
+        "anchor_occurrence": 1,
+        "value_below": 0.034,
+        "pad_top": 0.016
+      },
+      "mechanic_2_facility": {
+        "bbox": [0.712, 0.391, 0.950, 0.453],
+        "label": "Mechanic 2 repair facility #",
+        "anchor_phrases": ["where inspection occurred"],
+        "anchor_x_range": [0.65, 1.0],
+        "anchor_occurrence": 1,
+        "value_below": 0.034,
+        "pad_top": 0.016
+      },
+      "part4_repairs_inspected": {
+        "bbox": [0.050, 0.628, 0.950, 0.830],
+        "label": "Part 4: Repairs inspected",
+        "anchor_phrases": ["explain or describe the repairs"],
+        "anchor_x_range": [0.0, 0.85],
+        "value_below": 0.184,
+        "pad_top": 0.004
+      }
     }
   }
 }

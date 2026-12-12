@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   assignReceipt,
+  closeDesktopWindow,
   connectHubWebSocket,
   detectUiMode,
   fetchHubState,
+  fetchWindowState,
+  minimizeDesktopWindow,
   patchCase,
   purgeSession,
   saveHubConfig,
   saveOfficerProfile,
   selectCase,
+  startDesktopWindowDrag,
+  startDesktopWindowResize,
+  toggleMaximizeDesktopWindow,
   uploadBulkBatch,
   uploadSingleCase,
   wipeCase
@@ -30,8 +36,12 @@ import type {
   OfficerProfile,
   PortalMappings,
   ReceiptReconciliation,
+  UiTheme,
   UnassignedReceipt
 } from "./types";
+
+// Centralized app title so renaming later is a one-line change (#31)
+const APP_TITLE = "JeffAutomation";
 
 const EMPTY_PROFILE: OfficerProfile = {
   agency: "",
@@ -52,8 +62,32 @@ const EMPTY_HUB_CONFIG: HubConfig = {
     records_inspection_date: "DD-MM-YYYY",
     physical_inspection_date: "DD-MM-YYYY",
     lein_ncic_check_date: "DD-MM-YYYY"
-  }
+  },
+  ui_theme: "light"
 };
+
+const RESIZE_EDGES = ["n", "s", "w", "e", "nw", "ne", "sw", "se"] as const;
+
+const AppBrandIcon: React.FC = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" style={{ flexShrink: 0 }}>
+    <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="#173776" stroke="#3b82f6" strokeWidth="1.2" />
+    <path d="M6.5 4.8h6.8l3.2 3.2v11.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V5.8a1 1 0 0 1 1-1z" fill="#f8fafc" />
+    <path d="M13.3 4.8v3.2h3.2z" fill="#bfdbfe" />
+    <rect x="7.8" y="7.4" width="4.4" height="1.3" rx="0.6" fill="#2563eb" />
+    <rect x="7.8" y="10.2" width="6.5" height="1.1" rx="0.5" fill="#64748b" />
+    <rect x="7.8" y="12.5" width="6.5" height="1.1" rx="0.5" fill="#64748b" />
+    <rect x="7.8" y="14.8" width="4.5" height="1.1" rx="0.5" fill="#64748b" />
+    <circle cx="17.2" cy="17.3" r="4.4" fill="#16a34a" stroke="#173776" strokeWidth="1.2" />
+    <path
+      d="M15.3 17.4l1.3 1.3 2.5-2.7"
+      fill="none"
+      stroke="#ffffff"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
 
 export const App: React.FC = () => {
   const mode = useMemo(() => detectUiMode(), []);
@@ -62,9 +96,10 @@ export const App: React.FC = () => {
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [unassignedReceipts, setUnassignedReceipts] = useState<UnassignedReceipt[]>([]);
   const [reconciliations, setReconciliations] = useState<Record<string, ReceiptReconciliation>>({});
-  const [gpuStatus, setGpuStatus] = useState<GpuStatus>("ready");
+  const [gpuStatus, setGpuStatus] = useState<GpuStatus>("offline");
   const [profile, setProfile] = useState<OfficerProfile>(EMPTY_PROFILE);
   const [hubConfig, setHubConfig] = useState<HubConfig>(EMPTY_HUB_CONFIG);
+  const [previewTheme, setPreviewTheme] = useState<UiTheme | null>(null);
   const [portalMappings, setPortalMappings] = useState<PortalMappings>({ origin: "", pages: {} });
   const [busy, setBusy] = useState(false);
   const [extractionProgress, setExtractionProgress] = useState<ExtractionProgress>({
@@ -76,8 +111,16 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const [focusTarget, setFocusTarget] = useState<CropFocusTarget | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [forceMappingMode, setForceMappingMode] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
+  const [windowMaximized, setWindowMaximized] = useState(false);
+
+  const activeTheme: UiTheme = previewTheme ?? hubConfig.ui_theme ?? "light";
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = activeTheme;
+  }, [activeTheme]);
 
   const showToast = (msg: string) => {
     setCompletionToast(msg);
@@ -90,9 +133,9 @@ export const App: React.FC = () => {
     setActiveCaseId(snap.active_case_id ?? snap.cases?.[0]?.case_id ?? null);
     setUnassignedReceipts(snap.unassigned_receipts ?? []);
     if (snap.reconciliations) setReconciliations(snap.reconciliations);
-    setGpuStatus(snap.gpu_status ?? "ready");
+    setGpuStatus(snap.gpu_status ?? "offline");
     if (snap.officer_profile) setProfile(snap.officer_profile);
-    if (snap.hub_config) setHubConfig(snap.hub_config);
+    if (snap.hub_config) setHubConfig({ ...EMPTY_HUB_CONFIG, ...snap.hub_config });
     if (snap.portal_mappings) setPortalMappings(snap.portal_mappings);
   };
 
@@ -100,6 +143,12 @@ export const App: React.FC = () => {
     void fetchHubState()
       .then(applySnapshot)
       .catch(() => setErrorBanner("Waiting for JeffAutomation Local Hub (127.0.0.1:47821)..."));
+
+    if (mode === "desktop") {
+      void fetchWindowState()
+        .then((st) => setWindowMaximized(Boolean(st.maximized)))
+        .catch(() => {});
+    }
 
     const disconnect = connectHubWebSocket(
       (event) => {
@@ -140,6 +189,9 @@ export const App: React.FC = () => {
           setGpuStatus(p.gpu_status as GpuStatus);
         } else if (event.type === "profile_updated" && p.officer_profile) {
           setProfile(p.officer_profile as OfficerProfile);
+        } else if (event.type === "hub_config_updated" && p.hub_config) {
+          setHubConfig({ ...EMPTY_HUB_CONFIG, ...(p.hub_config as HubConfig) });
+          setPreviewTheme(null);
         } else if (event.type === "mappings_updated" && p.portal_mappings) {
           setPortalMappings(p.portal_mappings as PortalMappings);
         } else if (event.type === "session_purged") {
@@ -160,18 +212,39 @@ export const App: React.FC = () => {
       disconnect();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [mode]);
 
   const activeIndex = cases.findIndex((c) => c.case_id === activeCaseId);
   const activeCase = activeIndex >= 0 ? cases[activeIndex] : (cases[0] ?? null);
   const stageACases = useMemo(() => cases.filter((c) => c.stage === "stage_a"), [cases]);
+
+  const handleQuickThemeChange = async (nextTheme: UiTheme) => {
+    const nextCfg: HubConfig = { ...hubConfig, ui_theme: nextTheme };
+    setHubConfig(nextCfg);
+    setPreviewTheme(null);
+    try {
+      const saved = await saveHubConfig(nextCfg);
+      setHubConfig({ ...EMPTY_HUB_CONFIG, ...saved });
+    } catch {
+      // Keep optimistic theme applied locally
+    }
+  };
+
+  const handleToggleMaximize = async () => {
+    try {
+      const res = await toggleMaximizeDesktopWindow();
+      setWindowMaximized(Boolean(res.maximized));
+    } catch {
+      // Ignore outside native desktop host
+    }
+  };
 
   const handleUploadSingle = async (files: File[]) => {
     setBusy(true);
     setErrorBanner("");
     setExtractionProgress({
       active: true,
-      step: `Uploading ${files.length} PDF(s) to Local Hub & 4080 worker...`,
+      step: `Uploading ${files.length} PDF(s) to Local Hub & extraction server...`,
       progress: 0.08
     });
     try {
@@ -190,7 +263,7 @@ export const App: React.FC = () => {
     setErrorBanner("");
     setExtractionProgress({
       active: true,
-      step: `Batch extracting ${files.length} PDF(s) on 4080 worker...`,
+      step: `Batch extracting ${files.length} PDF(s) on server...`,
       progress: 0.08
     });
     try {
@@ -257,28 +330,28 @@ export const App: React.FC = () => {
 
   const handleJumpToDocument =
     mode === "desktop"
-      ? (documentId: string, label: string) => {
+      ? (documentId: string, pageIndex: number, label: string) => {
           setFocusTarget({
             documentId,
-            pageIndex: 0,
+            pageIndex: Math.max(0, pageIndex || 0),
             label,
             nonce: Date.now()
           });
         }
       : undefined;
 
-  const gpuPillClass =
+  const serverPillClass =
     gpuStatus === "ready"
       ? "pill-ready"
       : gpuStatus === "waking"
         ? "pill-waking"
-        : "pill-manual";
-  const gpuPillLabel =
+        : "pill-disconnected";
+  const serverPillLabel =
     gpuStatus === "ready"
-      ? "4080 Ready"
+      ? "Server Connected"
       : gpuStatus === "waking"
-        ? "Waking 4080..."
-        : "Manual Mode";
+        ? "Waking Server..."
+        : "Server Disconnected";
 
   const showExtractionBanner = busy || extractionProgress.active;
   const pct = Math.max(8, Math.min(100, Math.round((extractionProgress.progress || 0.1) * 100)));
@@ -304,7 +377,11 @@ export const App: React.FC = () => {
       </div>
 
       {cases.length === 0 ? (
-        <div className="muted">Queue is empty. Drop PDFs above to start your shift.</div>
+        <div className="muted">
+          {mode === "desktop"
+            ? "Queue is empty. Drop PDFs above to start your shift."
+            : "No scanned cases in queue yet. Drop & review PDFs in the Desktop App — cases appear here automatically."}
+        </div>
       ) : (
         cases.map((c) => {
           const isActive = activeCase?.case_id === c.case_id;
@@ -314,14 +391,18 @@ export const App: React.FC = () => {
               key={c.case_id}
               className={`queue-item ${isActive ? "active" : ""}`}
               onClick={() => void selectCase(c.case_id)}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                const rid = e.dataTransfer.getData("text/receipt-id");
-                if (rid && c.stage === "stage_a") {
-                  e.preventDefault();
-                  void assignReceipt(c.case_id, rid);
-                }
-              }}
+              onDragOver={mode === "desktop" ? (e) => e.preventDefault() : undefined}
+              onDrop={
+                mode === "desktop"
+                  ? (e) => {
+                      const rid = e.dataTransfer.getData("text/receipt-id");
+                      if (rid && c.stage === "stage_a") {
+                        e.preventDefault();
+                        void assignReceipt(c.case_id, rid);
+                      }
+                    }
+                  : undefined
+              }
             >
               <div className="queue-item-header">
                 <span className={`pill ${c.stage === "stage_a" ? "pill-stage-a" : "pill-stage-b"}`}>
@@ -355,13 +436,15 @@ export const App: React.FC = () => {
           </span>{" "}
           <strong>{activeCase.display_label}</strong>
         </div>
-        <button
-          type="button"
-          className="danger"
-          onClick={() => void wipeCase(activeCase.case_id)}
-        >
-          Wipe Case
-        </button>
+        {mode === "desktop" && (
+          <button
+            type="button"
+            className="danger"
+            onClick={() => void wipeCase(activeCase.case_id)}
+          >
+            Wipe Case
+          </button>
+        )}
       </div>
 
       {activeCase.stage === "stage_a" && activeCase.stage_a && (
@@ -391,37 +474,130 @@ export const App: React.FC = () => {
     <div className="card card-alt" style={{ padding: 20, textAlign: "center" }}>
       <strong>No active vehicle selected</strong>
       <div className="muted" style={{ marginTop: 4 }}>
-        Drop a TR-13A packet (or TR-13B form) into either the Desktop Companion App or Chrome/Edge
-        Side Panel—both stay synced instantaneously over localhost.
+        {mode === "desktop"
+          ? "Drop a TR-13A packet (or TR-13B form) above — both the Desktop App and Chrome/Edge Side Panel stay synced instantaneously over localhost."
+          : "Scan or drop packets in the JeffAutomation Desktop App — reviewed cases appear here ready to flip through and fill."}
       </div>
     </div>
   );
 
   return (
     <div className="app-shell">
+      {mode === "desktop" && !windowMaximized && (
+        <>
+          {RESIZE_EDGES.map((edge) => (
+            <div
+              key={edge}
+              className={`resize-edge resize-edge-${edge}`}
+              onMouseDown={(e) => {
+                if (e.button === 0) {
+                  e.preventDefault();
+                  void startDesktopWindowResize(edge);
+                }
+              }}
+            />
+          ))}
+        </>
+      )}
+
       <header className="topbar">
-        <div className="topbar-brand">
-          <span>JeffAutomation</span>
+        <div
+          className={`topbar-drag-area ${mode === "desktop" ? "pywebview-drag-region" : ""}`}
+          onMouseDown={(e) => {
+            if (mode === "desktop" && e.button === 0 && e.detail === 1) {
+              void startDesktopWindowDrag();
+            }
+          }}
+          onDoubleClick={() => {
+            if (mode === "desktop") void handleToggleMaximize();
+          }}
+        >
+          <div className="topbar-brand">
+            <AppBrandIcon />
+            <span>{APP_TITLE}</span>
+          </div>
           {cases.length > 0 && (
-            <span className="muted" style={{ color: "#cbd5e1" }}>
+            <span className="topbar-case-counter">
               Case {Math.max(1, activeIndex + 1)} of {cases.length}
             </span>
           )}
         </div>
+
         <div className="topbar-controls">
-          <span className={`pill ${gpuPillClass}`}>
+          <span className={`pill ${serverPillClass}`}>
             <span className="dot" />
-            {gpuPillLabel}
+            {serverPillLabel}
           </span>
-          <span className={`pill ${wsConnected ? "pill-ready" : "pill-waking"}`}>
-            {wsConnected ? "Hub Synced" : "Reconnecting..."}
-          </span>
+          {mode === "desktop" && (
+            <span className={`pill ${wsConnected ? "pill-ready" : "pill-waking"}`}>
+              {wsConnected ? "Hub Synced" : "Reconnecting..."}
+            </span>
+          )}
+          <select
+            className="theme-select"
+            aria-label="Theme"
+            title="Switch app theme"
+            value={activeTheme}
+            onChange={(e) => void handleQuickThemeChange(e.target.value as UiTheme)}
+          >
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+            <option value="vscode-blue">Chill Blue</option>
+          </select>
           <button type="button" onClick={() => setShowSettings(true)}>
-            Officer Profile
+            {mode === "desktop" ? "Officer Profile" : "Settings"}
           </button>
-          <button type="button" className="danger" onClick={() => void handleEndShift()}>
-            End Shift &amp; Purge
-          </button>
+          {mode === "desktop" && (
+            <button type="button" className="danger" onClick={() => void handleEndShift()}>
+              End Shift &amp; Purge
+            </button>
+          )}
+
+          {mode === "desktop" && (
+            <div className="window-controls" aria-label="Window controls">
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                title="Minimize"
+                aria-label="Minimize window"
+                onClick={() => void minimizeDesktopWindow()}
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                  <line x1="2" y1="6.5" x2="10" y2="6.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn"
+                title={windowMaximized ? "Restore" : "Maximize"}
+                aria-label={windowMaximized ? "Restore window" : "Maximize window"}
+                onClick={() => void handleToggleMaximize()}
+              >
+                {windowMaximized ? (
+                  <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                    <rect x="2" y="3.8" width="6.2" height="6.2" rx="1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                    <path d="M4.2 3.8V2.5a1 1 0 0 1 1-1h4.3a1 1 0 0 1 1 1v4.3a1 1 0 0 1-1 1H8.2" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                  </svg>
+                ) : (
+                  <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                    <rect x="2" y="2" width="8" height="8" rx="1" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className="win-ctrl-btn win-ctrl-close"
+                title="Minimize to System Tray"
+                aria-label="Close window to system tray"
+                onClick={() => void closeDesktopWindow()}
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
+                  <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -432,8 +608,8 @@ export const App: React.FC = () => {
               <span className="spinner" />
               <span>
                 {gpuStatus === "waking"
-                  ? "Waking LAN 4080 PC via Wake-on-LAN..."
-                  : extractionProgress.step || "Extracting documents on RTX 4080..."}
+                  ? "Waking extraction server via Wake-on-LAN..."
+                  : extractionProgress.step || "Extracting documents on server..."}
               </span>
             </div>
             <span>{pct}%</span>
@@ -492,16 +668,10 @@ export const App: React.FC = () => {
           <SidePanelBridge
             activeCase={activeCase}
             portalMappings={portalMappings}
+            forceMappingMode={forceMappingMode}
+            onMappingModeChange={setForceMappingMode}
             onDetectedPageChange={setDetectedPage}
             onMappingsUpdated={setPortalMappings}
-          />
-          <DropZones
-            busy={showExtractionBanner}
-            onUploadSingleCase={(files) => void handleUploadSingle(files)}
-            onUploadBulkBatch={(files) => void handleUploadBulk(files)}
-            unassignedReceipts={unassignedReceipts}
-            stageACases={stageACases}
-            onAssignReceipt={(cid, rid) => void assignReceipt(cid, rid)}
           />
           {queueList}
           <div className="card">{reviewPanel}</div>
@@ -512,15 +682,22 @@ export const App: React.FC = () => {
         <OfficerProfileModal
           profile={profile}
           hubConfig={hubConfig}
+          isSidePanel={mode === "sidepanel"}
+          onPreviewTheme={setPreviewTheme}
+          onOpenPortalMapping={() => setForceMappingMode(true)}
           onSaveProfile={async (next) => {
             const saved = await saveOfficerProfile(next);
             setProfile(saved);
           }}
           onSaveHubConfig={async (next) => {
             const saved = await saveHubConfig(next);
-            setHubConfig(saved);
+            setHubConfig({ ...EMPTY_HUB_CONFIG, ...saved });
+            setPreviewTheme(null);
           }}
-          onClose={() => setShowSettings(false)}
+          onClose={() => {
+            setPreviewTheme(null);
+            setShowSettings(false);
+          }}
         />
       )}
     </div>

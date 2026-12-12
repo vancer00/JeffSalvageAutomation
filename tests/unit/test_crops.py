@@ -96,25 +96,50 @@ def test_scanner_margin_shift_and_shrink_to_fit_auto_registration() -> None:
     """Verify ink content-box auto-registration cancels out scanner shift & scaling (#20)."""
     from shared.crops import detect_ink_content_box
 
-    # Create a 1200x1550 scanned page where TR-13B is shrunk to 90% and shifted down 4%
+    # Create a 1200x1550 scanned page where TR-13B's table frame is shrunk to 90% & shifted down 4%
     width, height = 1200, 1550
     img = Image.new("RGB", (width, height), (255, 255, 255))
     draw = ImageDraw.Draw(img)
 
-    # Outer form frame shifted/scaled: x in [0.10, 0.89], y in [0.09, 0.89]
-    fx1, fy1 = int(width * 0.10), int(height * 0.09)
-    fx2, fy2 = int(width * 0.89), int(height * 0.89)
+    # Outer table frame shifted down & scaled: x in [0.10, 0.89], y in [0.148, 0.885]
+    fx1, fy1 = int(width * 0.10), int(height * 0.148)
+    fx2, fy2 = int(width * 0.89), int(height * 0.885)
     draw.rectangle([fx1, fy1, fx2, fy2], outline=(20, 20, 20), width=4)
 
-    # Place a dark handwritten block at the shifted equivalent of control_number inside the frame
     cbox = detect_ink_content_box(img)
     assert cbox is not None
     assert abs(cbox[0] - 0.10) < 0.015
-    assert abs(cbox[1] - 0.09) < 0.015
+    assert abs(cbox[1] - 0.148) < 0.015
 
     crops = extract_template_crops(
         img, "tr13b_0417", page_index=0, fields=["control_number", "public_vin"], auto_register=True
     )
-    # Registered bbox must shift down relative to raw template bbox (0.038 -> ~0.078+)
-    assert crops["control_number"].bbox[1] > 0.065
-    assert crops["public_vin"].bbox[1] > 0.220
+    # Registered bbox shifts down cleanly with the shifted table frame (public_vin 0.213 -> ~0.243)
+    assert crops["control_number"].bbox[1] > 0.100
+    assert crops["public_vin"].bbox[1] > 0.235
+
+
+def test_pdf_text_layer_anchoring_and_thin_vlm_bbox_value_padding() -> None:
+    """Verify PDF text-layer label anchoring handles shifted/older revisions cleanly (#29)."""
+    page = _synthetic_color_page()
+    # Simulate an older TR-13A where "Vehicle identification number:" shifted down by +6%
+    shifted_lines = [
+        {"text": "Owner's name and driver's license number:", "bbox": (0.058, 0.360, 0.48, 0.376)},
+        {"text": "Vehicle identification number:", "bbox": (0.247, 0.448, 0.474, 0.464)},
+    ]
+    crops = extract_template_crops(
+        page,
+        "tr13a_0826",
+        page_index=0,
+        fields=["owner_name_and_dln", "vin"],
+        text_lines=shifted_lines,
+    )
+    # Crop must anchor directly to the shifted label y0 and extend below y1 to cover the value
+    assert 0.350 <= crops["owner_name_and_dln"].bbox[1] <= 0.362
+    assert crops["owner_name_and_dln"].bbox[3] >= 0.398
+    assert 0.438 <= crops["vin"].bbox[1] <= 0.450
+    assert crops["vin"].bbox[3] >= 0.488
+
+    # Thin VLM bbox around a label must expand generously downward so the value below is visible
+    dyn = extract_dynamic_crops(page, {"title_state": (0.10, 0.05, 0.35, 0.07)})
+    assert dyn["title_state"].bbox[3] >= 0.095

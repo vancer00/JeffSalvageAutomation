@@ -149,7 +149,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ documents, focusTarget, on
                 padding: "2px 6px",
                 background: "var(--danger-soft)",
                 color: "var(--danger)",
-                borderColor: "#fca5a5"
+                borderColor: "var(--danger-border)"
               }}
               onClick={() => onClearFocus?.()}
             >

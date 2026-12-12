@@ -2,56 +2,360 @@
   "form_id": "TR-13B",
   "revision": "4/17",
   "page_count": 1,
-  "notes": "Normalized (x1, y1, x2, y2) crop boxes measured from Michigan TR-13B (4/17) with reference ink content_box for scanner auto-registration and generous lower y2 padding to capture handwriting.",
+  "notes": "Exact cell-border-calibrated crop boxes measured from Michigan TR-13B (Rev. 4/17) PDF drawings with PyMuPDF label anchors and outer grid-frame landmark (#29).",
   "content_boxes": {
     "0": [0.0588, 0.0511, 0.9412, 0.9362]
   },
+  "table_frame_box": {
+    "0": [0.0588, 0.1077, 0.9412, 0.9268]
+  },
   "pages": {
     "0": {
-      "control_number": {"bbox": [0.796, 0.038, 0.960, 0.100], "label": "Control Number (Red)", "red_boost": true},
-      "police_complaint_number": {"bbox": [0.060, 0.106, 0.204, 0.156], "label": "Police Complaint #"},
-      "inspection_fee": {"bbox": [0.198, 0.106, 0.360, 0.156], "label": "Inspection Fee"},
-      "owner_name": {"bbox": [0.356, 0.106, 0.704, 0.156], "label": "Owner's Name"},
-      "dealer_number": {"bbox": [0.698, 0.106, 0.948, 0.156], "label": "Dealer License Number"},
-      "title_number_and_state": {"bbox": [0.060, 0.144, 0.360, 0.192], "label": "Title Number & Issuing State"},
-      "applicant_full_name": {"bbox": [0.356, 0.144, 0.704, 0.192], "label": "Applicant Name"},
-      "dln_number": {"bbox": [0.698, 0.144, 0.948, 0.192], "label": "Applicant DLN / PID"},
-      "public_vin": {"bbox": [0.060, 0.210, 0.616, 0.252], "label": "Public VIN & Missing Plate Checkbox"},
-      "missing_vin_plate_reason": {"bbox": [0.610, 0.210, 0.948, 0.252], "label": "Reason Given for Missing VIN Plate"},
-      "engine_number": {"bbox": [0.060, 0.238, 0.322, 0.278], "label": "Engine Number"},
-      "unibody_secondary_vin": {"bbox": [0.316, 0.238, 0.616, 0.278], "label": "Unibody / Secondary VIN"},
-      "frame_secondary_vin": {"bbox": [0.610, 0.238, 0.948, 0.278], "label": "Frame / Secondary VIN"},
-      "federal_cert_label_vin": {"bbox": [0.060, 0.262, 0.322, 0.303], "label": "VIN from Federal Cert Label"},
-      "transmission_number": {"bbox": [0.316, 0.262, 0.616, 0.303], "label": "Transmission Number"},
-      "lein_ncic_check_date": {"bbox": [0.610, 0.262, 0.948, 0.303], "label": "Date LEIN / NCIC Check Completed"},
-      "requires_parts_labeling": {"bbox": [0.060, 0.290, 0.616, 0.330], "label": "Federal Theft Law Parts Labeling Yes/No"},
-      "parts_labeling_block": {"bbox": [0.060, 0.322, 0.948, 0.474], "label": "All 14 Federal Theft Law Component Parts"},
-      "part_left_front_fender": {"bbox": [0.060, 0.341, 0.498, 0.371], "label": "Left Front Fender"},
-      "part_right_front_fender": {"bbox": [0.060, 0.358, 0.498, 0.388], "label": "Right Front Fender"},
-      "part_left_front_door": {"bbox": [0.060, 0.375, 0.498, 0.405], "label": "Left Front Door"},
-      "part_right_front_door": {"bbox": [0.060, 0.392, 0.498, 0.422], "label": "Right Front Door"},
-      "part_left_rear_door": {"bbox": [0.060, 0.409, 0.498, 0.438], "label": "Left Rear Door"},
-      "part_right_rear_door": {"bbox": [0.060, 0.425, 0.498, 0.455], "label": "Right Rear Door"},
-      "part_trunk_floor_pan": {"bbox": [0.060, 0.443, 0.498, 0.473], "label": "Trunk Floor Pan"},
-      "part_left_rear_quarter": {"bbox": [0.500, 0.341, 0.944, 0.371], "label": "Left Rear Quarter"},
-      "part_right_rear_quarter": {"bbox": [0.500, 0.358, 0.944, 0.388], "label": "Right Rear Quarter"},
-      "part_front_bumper": {"bbox": [0.500, 0.375, 0.944, 0.405], "label": "Front Bumper"},
-      "part_rear_bumper": {"bbox": [0.500, 0.392, 0.944, 0.422], "label": "Rear Bumper"},
-      "part_hood": {"bbox": [0.500, 0.409, 0.944, 0.438], "label": "Hood"},
-      "part_deck_lid_tailgate": {"bbox": [0.500, 0.425, 0.944, 0.455], "label": "Deck Lid / Tailgate"},
-      "part_pickup_cargo_box": {"bbox": [0.500, 0.443, 0.944, 0.473], "label": "Pickup Cargo Box"},
-      "comments": {"bbox": [0.060, 0.470, 0.948, 0.526], "label": "Comments"},
-      "records_inspection_date": {"bbox": [0.060, 0.718, 0.272, 0.764], "label": "Date of Inspection of Records"},
-      "records_inspection_duration_min": {"bbox": [0.268, 0.718, 0.484, 0.764], "label": "Inspection of Records Duration"},
-      "svi_number": {"bbox": [0.478, 0.718, 0.616, 0.764], "label": "SVI Number"},
-      "vehicle_passed": {"bbox": [0.610, 0.716, 0.948, 0.764], "label": "Vehicle Passed / Failed"},
-      "physical_inspection_date": {"bbox": [0.060, 0.750, 0.272, 0.796], "label": "Date of Physical Inspection"},
-      "physical_inspection_duration_min": {"bbox": [0.268, 0.750, 0.484, 0.796], "label": "Physical Inspection Duration"},
-      "inspection_street": {"bbox": [0.478, 0.750, 0.948, 0.796], "label": "Inspection Location - Address"},
-      "officer_agency": {"bbox": [0.060, 0.783, 0.322, 0.828], "label": "Agency"},
-      "officer_rank": {"bbox": [0.316, 0.783, 0.484, 0.828], "label": "Rank"},
-      "inspection_city_zip": {"bbox": [0.478, 0.783, 0.948, 0.828], "label": "Inspection Location - City & Zip"},
-      "officer_badge_number": {"bbox": [0.610, 0.884, 0.758, 0.938], "label": "Officer Badge #"}
+      "control_number": {
+        "bbox": [0.800, 0.048, 0.955, 0.098],
+        "label": "Control Number (Red Top-Right)",
+        "red_boost": true
+      },
+      "police_complaint_number": {
+        "bbox": [0.056, 0.107, 0.201, 0.150],
+        "label": "Police Complaint #",
+        "anchor_phrases": ["police complaint"],
+        "anchor_x_range": [0.0, 0.25],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      },
+      "inspection_fee": {
+        "bbox": [0.197, 0.107, 0.355, 0.150],
+        "label": "Inspection Fee Collected by Agency",
+        "anchor_phrases": ["inspection fee"],
+        "anchor_x_range": [0.15, 0.40],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      },
+      "owner_name": {
+        "bbox": [0.351, 0.107, 0.701, 0.150],
+        "label": "Owner's Name",
+        "anchor_phrases": ["owners name-business", "owner's name"],
+        "anchor_x_range": [0.30, 0.72],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      },
+      "dealer_number": {
+        "bbox": [0.697, 0.107, 0.944, 0.150],
+        "label": "Dealer License Number",
+        "anchor_phrases": ["dealer license number"],
+        "anchor_x_range": [0.65, 0.96],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      },
+      "title_number_and_state": {
+        "bbox": [0.056, 0.145, 0.355, 0.185],
+        "label": "Title Number and Issuing State",
+        "anchor_phrases": ["title number and issuing state"],
+        "anchor_x_range": [0.0, 0.40],
+        "value_below": 0.028,
+        "pad_top": 0.005
+      },
+      "applicant_full_name": {
+        "bbox": [0.351, 0.145, 0.701, 0.185],
+        "label": "Name of Person Presenting Vehicle (Applicant)",
+        "anchor_phrases": ["name of person presenting"],
+        "anchor_x_range": [0.30, 0.72],
+        "value_below": 0.028,
+        "pad_top": 0.005
+      },
+      "dln_number": {
+        "bbox": [0.697, 0.145, 0.944, 0.185],
+        "label": "Driver's License or PID Number of Applicant",
+        "anchor_phrases": ["drivers license or pid", "driver's license or pid"],
+        "anchor_x_range": [0.65, 0.96],
+        "value_below": 0.028,
+        "pad_top": 0.005
+      },
+      "public_vin": {
+        "bbox": [0.056, 0.213, 0.613, 0.246],
+        "label": "Public VIN & Missing VIN Plate Checkbox",
+        "anchor_phrases": ["public vin"],
+        "anchor_x_range": [0.0, 0.50],
+        "value_below": 0.022,
+        "pad_top": 0.005
+      },
+      "missing_vin_plate_reason": {
+        "bbox": [0.608, 0.213, 0.944, 0.246],
+        "label": "Reason Given for Missing VIN Plate",
+        "anchor_phrases": ["reason given for missing vin"],
+        "anchor_x_range": [0.55, 0.96],
+        "value_below": 0.022,
+        "pad_top": 0.005
+      },
+      "engine_number": {
+        "bbox": [0.056, 0.240, 0.318, 0.270],
+        "label": "Engine Number",
+        "anchor_phrases": ["engine number"],
+        "anchor_x_range": [0.0, 0.35],
+        "value_below": 0.020,
+        "pad_top": 0.004
+      },
+      "unibody_secondary_vin": {
+        "bbox": [0.314, 0.240, 0.613, 0.270],
+        "label": "Unibody / Secondary VIN",
+        "anchor_phrases": ["unibody / secondary"],
+        "anchor_x_range": [0.28, 0.65],
+        "value_below": 0.020,
+        "pad_top": 0.004
+      },
+      "frame_secondary_vin": {
+        "bbox": [0.608, 0.240, 0.944, 0.270],
+        "label": "Frame / Secondary VIN",
+        "anchor_phrases": ["frame / secondary"],
+        "anchor_x_range": [0.55, 0.96],
+        "value_below": 0.020,
+        "pad_top": 0.004
+      },
+      "federal_cert_label_vin": {
+        "bbox": [0.056, 0.264, 0.318, 0.296],
+        "label": "VIN from Federal Certificate Label",
+        "anchor_phrases": ["vin from federal certificate"],
+        "anchor_x_range": [0.0, 0.35],
+        "value_below": 0.022,
+        "pad_top": 0.004
+      },
+      "transmission_number": {
+        "bbox": [0.314, 0.264, 0.613, 0.296],
+        "label": "Transmission Number",
+        "anchor_phrases": ["transmission number"],
+        "anchor_x_range": [0.28, 0.65],
+        "value_below": 0.022,
+        "pad_top": 0.004
+      },
+      "lein_ncic_check_date": {
+        "bbox": [0.608, 0.264, 0.944, 0.296],
+        "label": "Date LEIN / NCIC Check Completed",
+        "anchor_phrases": ["date lein / ncic", "lein / ncic"],
+        "anchor_x_range": [0.55, 0.96],
+        "value_below": 0.022,
+        "pad_top": 0.004
+      },
+      "requires_parts_labeling": {
+        "bbox": [0.056, 0.291, 0.613, 0.324],
+        "label": "Parts Labeling Required (Yes / No)",
+        "anchor_phrases": ["parts labeling:"],
+        "anchor_x_range": [0.0, 0.62],
+        "value_below": 0.023,
+        "pad_top": 0.004
+      },
+      "parts_labeling_block": {
+        "bbox": [0.056, 0.340, 0.944, 0.474],
+        "label": "14 Federal Theft Law Major Component Parts"
+      },
+      "part_left_front_fender": {
+        "bbox": [0.058, 0.346, 0.498, 0.369],
+        "label": "Left Front Fender",
+        "anchor_phrases": ["left front fender"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_right_front_fender": {
+        "bbox": [0.058, 0.363, 0.498, 0.386],
+        "label": "Right Front Fender",
+        "anchor_phrases": ["right front fender"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_left_front_door": {
+        "bbox": [0.058, 0.380, 0.498, 0.403],
+        "label": "Left Front Door",
+        "anchor_phrases": ["left front door"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_right_front_door": {
+        "bbox": [0.058, 0.397, 0.498, 0.420],
+        "label": "Right Front Door",
+        "anchor_phrases": ["right front door"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_left_rear_door": {
+        "bbox": [0.058, 0.414, 0.498, 0.437],
+        "label": "Left Rear Door",
+        "anchor_phrases": ["left rear door"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_right_rear_door": {
+        "bbox": [0.058, 0.431, 0.498, 0.454],
+        "label": "Right Rear Door",
+        "anchor_phrases": ["right rear door"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_trunk_floor_pan": {
+        "bbox": [0.058, 0.448, 0.498, 0.473],
+        "label": "Trunk Floor Pan",
+        "anchor_phrases": ["trunk floor pan"],
+        "anchor_x_range": [0.0, 0.48],
+        "value_below": 0.009,
+        "pad_top": 0.006
+      },
+      "part_left_rear_quarter": {
+        "bbox": [0.502, 0.346, 0.942, 0.369],
+        "label": "Left Rear Quarter",
+        "anchor_phrases": ["left rear quarter"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_right_rear_quarter": {
+        "bbox": [0.502, 0.363, 0.942, 0.386],
+        "label": "Right Rear Quarter",
+        "anchor_phrases": ["right rear quarter"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_front_bumper": {
+        "bbox": [0.502, 0.380, 0.942, 0.403],
+        "label": "Front Bumper",
+        "anchor_phrases": ["front bumper"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_rear_bumper": {
+        "bbox": [0.502, 0.397, 0.942, 0.420],
+        "label": "Rear Bumper",
+        "anchor_phrases": ["rear bumper"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_hood": {
+        "bbox": [0.502, 0.414, 0.942, 0.437],
+        "label": "Hood",
+        "anchor_phrases": ["hood"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_deck_lid_tailgate": {
+        "bbox": [0.502, 0.431, 0.942, 0.454],
+        "label": "Deck Lid / Tailgate",
+        "anchor_phrases": ["deck lid"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.007,
+        "pad_top": 0.006
+      },
+      "part_pickup_cargo_box": {
+        "bbox": [0.502, 0.448, 0.942, 0.473],
+        "label": "Pickup Cargo Box",
+        "anchor_phrases": ["pickup cargo box"],
+        "anchor_x_range": [0.48, 0.96],
+        "value_below": 0.009,
+        "pad_top": 0.006
+      },
+      "comments": {
+        "bbox": [0.056, 0.472, 0.944, 0.518],
+        "label": "Comments",
+        "anchor_phrases": ["comments:"],
+        "anchor_x_range": [0.0, 0.35],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      },
+      "records_inspection_date": {
+        "bbox": [0.056, 0.720, 0.266, 0.757],
+        "label": "Date of Inspection of Records",
+        "anchor_phrases": ["date of inspection of records"],
+        "anchor_x_range": [0.0, 0.32],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "records_inspection_duration_min": {
+        "bbox": [0.263, 0.720, 0.480, 0.757],
+        "label": "Inspection of Records Duration",
+        "anchor_phrases": ["inspection of records duration"],
+        "anchor_x_range": [0.22, 0.52],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "svi_number": {
+        "bbox": [0.476, 0.720, 0.613, 0.757],
+        "label": "SVI Number",
+        "anchor_phrases": ["svi number"],
+        "anchor_x_range": [0.44, 0.66],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "vehicle_passed": {
+        "bbox": [0.608, 0.720, 0.944, 0.757],
+        "label": "Vehicle Passed / Failed",
+        "anchor_phrases": ["vehicle passed"],
+        "anchor_x_range": [0.58, 0.96],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "physical_inspection_date": {
+        "bbox": [0.056, 0.752, 0.266, 0.789],
+        "label": "Date of Physical Inspection",
+        "anchor_phrases": ["date of physical inspection"],
+        "anchor_x_range": [0.0, 0.32],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "physical_inspection_duration_min": {
+        "bbox": [0.263, 0.752, 0.480, 0.789],
+        "label": "Physical Inspection Duration",
+        "anchor_phrases": ["physical inspection duration"],
+        "anchor_x_range": [0.22, 0.52],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "inspection_street": {
+        "bbox": [0.476, 0.752, 0.944, 0.789],
+        "label": "Inspection Location - Address",
+        "anchor_phrases": ["inspection location - address", "inspection location"],
+        "anchor_x_range": [0.44, 0.96],
+        "value_below": 0.025,
+        "pad_top": 0.005
+      },
+      "officer_agency": {
+        "bbox": [0.056, 0.783, 0.318, 0.821],
+        "label": "Agency",
+        "anchor_phrases": ["agency"],
+        "anchor_x_range": [0.0, 0.35],
+        "value_below": 0.026,
+        "pad_top": 0.005
+      },
+      "officer_rank": {
+        "bbox": [0.314, 0.783, 0.480, 0.821],
+        "label": "Rank",
+        "anchor_phrases": ["rank"],
+        "anchor_x_range": [0.28, 0.52],
+        "value_below": 0.026,
+        "pad_top": 0.005
+      },
+      "inspection_city_zip": {
+        "bbox": [0.476, 0.783, 0.944, 0.821],
+        "label": "Inspection Location - City & ZIP",
+        "anchor_phrases": ["city & zip", "city and zip"],
+        "anchor_x_range": [0.44, 0.96],
+        "value_below": 0.026,
+        "pad_top": 0.005
+      },
+      "officer_badge_number": {
+        "bbox": [0.608, 0.888, 0.752, 0.930],
+        "label": "Officer Badge #",
+        "anchor_phrases": ["officer badge"],
+        "anchor_x_range": [0.55, 0.80],
+        "value_below": 0.030,
+        "pad_top": 0.005
+      }
     }
   }
 }

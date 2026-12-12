@@ -1,4 +1,4 @@
-"""In-memory Pillow/NumPy field cropper, ink auto-registration & Red Control # booster (#5, #20)."""
+"""In-memory Pillow/NumPy field cropper, landmark alignment & Red Control booster (#5, #20, #29)."""
 
 from __future__ import annotations
 
@@ -45,27 +45,26 @@ def load_form_template(template_name: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _downscale_rgb(image: Image.Image, max_dim: int = 900) -> Image.Image:
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    if max(w, h) > max_dim:
+        scale = max_dim / max(w, h)
+        return rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BOX)
+    return rgb
+
+
 def detect_ink_content_box(image: Image.Image, edge_ignore_frac: float = 0.015) -> BBox | None:
     """Detect the normalized [x1, y1, x2, y2] ink content frame of a rendered/scanned form.
 
     Ignores outer scanner border shadows (edge_ignore_frac) and isolated dust specks,
     returning None if the page is blank or lacks a plausible full-form ink extent.
     """
-    rgb = image.convert("RGB")
-    # Downscale slightly for blazing-fast (<5ms) content detection
-    max_dim = 900
-    w, h = rgb.size
-    if max(w, h) > max_dim:
-        scale = max_dim / max(w, h)
-        small = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BOX)
-    else:
-        small = rgb
-
+    small = _downscale_rgb(image, max_dim=900)
     sw, sh = small.size
     arr = np.asarray(small, dtype=np.uint8)
     ink = arr.min(axis=2) < 205
 
-    # Ignore outermost scanner edge shadow strips
     mx = max(1, int(sw * edge_ignore_frac))
     my = max(1, int(sh * edge_ignore_frac))
     if sw > 2 * mx + 10 and sh > 2 * my + 10:
@@ -86,8 +85,82 @@ def detect_ink_content_box(image: Image.Image, edge_ignore_frac: float = 0.015) 
     x2 = float(xs[-1] + 1) / sw
     y2 = float(ys[-1] + 1) / sh
 
-    # Sanity guard: only auto-register if ink spans a realistic form extent (>= 55% width & height)
     if (x2 - x1) < 0.55 or (y2 - y1) < 0.55:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def detect_tr13a_gray_banners(image: Image.Image) -> tuple[float, float] | None:
+    """Detect the two full-width light-gray Part 1 & Part 2 section banners on TR-13A Page 1.
+
+    Immune to clipped footers, punch holes, or print-to-PDF top timestamps because both
+    banners sit safely in the interior (y ~ 0.22..0.60) and span >70% of the page width.
+    """
+    small = _downscale_rgb(image, max_dim=800)
+    sw, sh = small.size
+    arr = np.asarray(small, dtype=np.int16)
+    lum = (arr[:, :, 0] + arr[:, :, 1] + arr[:, :, 2]) / 3.0
+    spread = arr.max(axis=2) - arr.min(axis=2)
+
+    # Light-gray banner fill (excluding white background >244 and dark ink <165)
+    is_gray = (lum >= 170) & (lum <= 242) & (spread <= 20)
+    row_frac = is_gray.mean(axis=1)
+
+    # Find contiguous horizontal bands spanning at least 60% of the page width
+    band_rows = np.where(row_frac >= 0.60)[0]
+    if len(band_rows) < 4:
+        return None
+
+    bands: list[tuple[float, float]] = []
+    start = int(band_rows[0])
+    prev = start
+    for r in band_rows[1:]:
+        ri = int(r)
+        if ri > prev + 3:
+            if prev - start >= 3:
+                bands.append((start / sh, (prev + 1) / sh))
+            start = ri
+        prev = ri
+    if prev - start >= 3:
+        bands.append((start / sh, (prev + 1) / sh))
+
+    # Match the Part 1 banner (y in 0.18..0.42) and Part 2 banner (y in 0.40..0.68)
+    # separated by ~0.16..0.30 of page height
+    best_pair: tuple[float, float] | None = None
+    best_err = 999.0
+    for i in range(len(bands)):
+        c1 = 0.5 * (bands[i][0] + bands[i][1])
+        if not (0.18 <= c1 <= 0.42):
+            continue
+        for j in range(i + 1, len(bands)):
+            c2 = 0.5 * (bands[j][0] + bands[j][1])
+            sep = c2 - c1
+            if 0.16 <= sep <= 0.30:
+                err = abs(sep - 0.222) + 0.3 * abs(c1 - 0.289)
+                if err < best_err:
+                    best_err = err
+                    best_pair = (c1, c2)
+    return best_pair
+
+
+def detect_table_frame_box(image: Image.Image) -> BBox | None:
+    """Detect the heavy black outer grid rectangle on forms like TR-13B (immune to footer clip)."""
+    small = _downscale_rgb(image, max_dim=800)
+    sw, sh = small.size
+    arr = np.asarray(small, dtype=np.uint8)
+    dark = arr.min(axis=2) < 130
+
+    # Long horizontal rules (>65% page width) and vertical rules (>55% page height)
+    h_rules = np.where(dark.mean(axis=1) >= 0.65)[0]
+    v_rules = np.where(dark.mean(axis=0) >= 0.55)[0]
+    if len(h_rules) < 2 or len(v_rules) < 2:
+        return None
+
+    x1 = float(v_rules[0]) / sw
+    x2 = float(v_rules[-1] + 1) / sw
+    y1 = float(h_rules[0]) / sh
+    y2 = float(h_rules[-1] + 1) / sh
+    if (x2 - x1) < 0.65 or (y2 - y1) < 0.60:
         return None
     return (x1, y1, x2, y2)
 
@@ -117,6 +190,140 @@ def map_bbox_to_content_box(
         max(0.01, min(1.0, nx2)),
         max(0.01, min(1.0, ny2)),
     )
+
+
+def _map_bbox_with_banner_y(
+    bbox: BBox,
+    tpl_banners: tuple[float, float],
+    page_banners: tuple[float, float],
+    tpl_cbox: BBox | None,
+    page_cbox: BBox | None,
+) -> BBox:
+    """Map x from horizontal content bounds and y directly from internal Part 1/Part 2 banners."""
+    bx1, by1, bx2, by2 = bbox
+    if tpl_cbox and page_cbox:
+        tw = max(1e-6, tpl_cbox[2] - tpl_cbox[0])
+        pw = max(1e-6, page_cbox[2] - page_cbox[0])
+        nx1 = page_cbox[0] + ((bx1 - tpl_cbox[0]) / tw) * pw
+        nx2 = page_cbox[0] + ((bx2 - tpl_cbox[0]) / tw) * pw
+    else:
+        nx1, nx2 = bx1, bx2
+
+    tb1, tb2 = tpl_banners
+    pb1, pb2 = page_banners
+    sy = (pb2 - pb1) / max(1e-6, tb2 - tb1)
+    # Guard against wild scale distortion
+    if not (0.75 <= sy <= 1.25):
+        sy = 1.0
+    ny1 = pb1 + (by1 - tb1) * sy
+    ny2 = pb1 + (by2 - tb1) * sy
+    return (
+        max(0.0, min(0.99, nx1)),
+        max(0.0, min(0.99, ny1)),
+        max(0.01, min(1.0, nx2)),
+        max(0.01, min(1.0, ny2)),
+    )
+
+
+def _anchor_bbox_from_text_lines(
+    spec: dict[str, Any],
+    fallback_bbox: BBox,
+    text_lines: list[dict[str, Any]],
+) -> BBox | None:
+    """Locate a field's exact printed label in PDF text layer and frame the value zone below it."""
+    phrases = spec.get("anchor_phrases")
+    if not phrases or not text_lines:
+        return None
+    x_range = spec.get("anchor_x_range") or [0.0, 1.0]
+    min_x, max_x = float(x_range[0]), float(x_range[1])
+    occurrence = int(spec.get("anchor_occurrence", 0))
+    value_below = float(spec.get("value_below", 0.032))
+    pad_top = float(spec.get("pad_top", 0.004))
+
+    matches: list[tuple[float, float, float, float]] = []
+    lower_phrases = [str(p).lower() for p in phrases]
+    for ln in text_lines:
+        txt = str(ln.get("text", "")).strip().lower()
+        lb = ln.get("bbox")
+        if not txt or not lb or len(lb) != 4:
+            continue
+        lx0, ly0, lx1, ly1 = float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])
+        if lx0 < min_x - 0.04 or lx0 > max_x + 0.04:
+            continue
+        if any(p in txt for p in lower_phrases):
+            matches.append((lx0, ly0, lx1, ly1))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda b: (b[1], b[0]))
+    if occurrence >= len(matches):
+        return None
+
+    lx0, ly0, _lx1, ly1 = matches[occurrence]
+    # Keep template column horizontal span shifted gently if page margins shifted
+    fx1, _fy1, fx2, _fy2 = fallback_bbox
+    ny1 = max(0.0, ly0 - pad_top)
+    ny2 = min(1.0, ly1 + value_below)
+    # Ensure left edge never cuts off the detected label start
+    nx1 = max(0.0, min(fx1, lx0 - 0.008))
+    nx2 = min(1.0, max(fx2, nx1 + 0.06))
+    if ny2 <= ny1 + 0.008:
+        return None
+    return (nx1, ny1, nx2, ny2)
+
+
+def refine_bbox_for_value_below(
+    image: Image.Image,
+    bbox: BBox,
+    max_expand_down: float = 0.016,
+) -> BBox:
+    """Expand bottom edge slightly downward if handwriting/value strokes cross near y2 (#29)."""
+    x1, y1, x2, y2 = bbox
+    height_frac = y2 - y1
+    # Only apply to single-row fields (avoid multi-line textareas or full tables)
+    if height_frac <= 0.015 or height_frac >= 0.095 or y2 >= 0.98:
+        return bbox
+
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    left = max(0, min(w - 1, int(round(x1 * w))))
+    right = max(left + 1, min(w, int(round(x2 * w))))
+    top = max(0, min(h - 1, int(round(y1 * h))))
+    probe_bottom = min(h, int(round(min(0.995, y2 + max_expand_down) * h)))
+    cur_bottom = max(top + 2, min(probe_bottom, int(round(y2 * h))))
+    if probe_bottom <= cur_bottom + 2 or right - left < 8:
+        return bbox
+
+    strip = np.asarray(rgb.crop((left, top, right, probe_bottom)), dtype=np.uint8)
+    # Dark strokes (ignoring light gray shading > 185)
+    dark = strip.min(axis=2) < 175
+    row_density = dark.mean(axis=1)
+
+    rel_cur = cur_bottom - top
+    # Check if there is active ink right at the current bottom border (within last 3px),
+    # ignoring solid full-width table horizontal border rules (>= 0.78 density)
+    edge_band = row_density[max(0, rel_cur - 3) : min(len(row_density), rel_cur + 3)]
+    if len(edge_band) == 0 or float(edge_band.max()) < 0.018 or float(edge_band.max()) >= 0.78:
+        return bbox
+
+    # Walk downward through the contiguous stroke band until a 3px whitespace gap or solid rule
+    extra = 0
+    gap = 0
+    for idx in range(rel_cur, len(row_density)):
+        if row_density[idx] >= 0.78:
+            break
+        if row_density[idx] >= 0.015:
+            extra = idx - rel_cur + 1
+            gap = 0
+        else:
+            gap += 1
+            if gap >= 3:
+                break
+
+    if extra <= 0:
+        return bbox
+    new_y2 = min(0.995, (cur_bottom + extra + 3) / h)
+    return (x1, y1, x2, max(y2, new_y2))
 
 
 def clamp_padded_bbox(bbox: BBox, pad: float = 0.0) -> BBox:
@@ -184,14 +391,20 @@ def extract_template_crops(
     page_index: int = 0,
     fields: list[str] | None = None,
     auto_register: bool = True,
+    text_lines: list[dict[str, Any]] | None = None,
 ) -> dict[str, CropBytesResult]:
-    """Slice template regions from a rendered/scanned page with ink-frame auto-registration.
+    """Slice template regions from a rendered/scanned page with 3-tier precision anchoring (#29).
 
-    Returns exact page-space normalized bboxes so UI red-box overlays match snippets 1:1.
+    Tier 1: Exact PDF text-layer label anchoring (when embedded text lines are supplied).
+    Tier 2: Internal structural landmarks (TR-13A gray Part 1/Part 2 banners or TR-13B outer table
+            frame), falling back to aspect-guarded ink content-box registration.
+    Tier 3: Downward value-zone refinement so handwriting below a label is never clipped.
     """
     tpl = load_form_template(template_name)
-    page_spec: dict[str, Any] = tpl.get("pages", {}).get(str(page_index), {})
-    raw_tpl_cbox = tpl.get("content_boxes", {}).get(str(page_index))
+    page_key = str(page_index)
+    page_spec: dict[str, Any] = tpl.get("pages", {}).get(page_key, {})
+
+    raw_tpl_cbox = tpl.get("content_boxes", {}).get(page_key)
     tpl_cbox: BBox | None = (
         (
             float(raw_tpl_cbox[0]),
@@ -204,6 +417,46 @@ def extract_template_crops(
     )
     page_cbox = detect_ink_content_box(image) if (auto_register and tpl_cbox) else None
 
+    # Tier 2A: TR-13A gray banners (immune to clipped bottom footer!)
+    raw_tpl_banners = tpl.get("gray_banner_centers", {}).get(page_key)
+    tpl_banners = (
+        (float(raw_tpl_banners[0]), float(raw_tpl_banners[1])) if raw_tpl_banners else None
+    )
+    page_banners = detect_tr13a_gray_banners(image) if (auto_register and tpl_banners) else None
+
+    # Tier 2B: TR-13B outer black table grid frame (immune to clipped bottom footer!)
+    raw_tpl_frame = tpl.get("table_frame_box", {}).get(page_key)
+    tpl_frame: BBox | None = (
+        (
+            float(raw_tpl_frame[0]),
+            float(raw_tpl_frame[1]),
+            float(raw_tpl_frame[2]),
+            float(raw_tpl_frame[3]),
+        )
+        if raw_tpl_frame
+        else None
+    )
+    page_frame = detect_table_frame_box(image) if (auto_register and tpl_frame) else None
+
+    # Guard against outer-ink footer clipping shrinking y2 and pulling all crops upward!
+    safe_page_cbox = page_cbox
+    if tpl_cbox and page_cbox:
+        tw = max(1e-6, tpl_cbox[2] - tpl_cbox[0])
+        th = max(1e-6, tpl_cbox[3] - tpl_cbox[1])
+        pw = page_cbox[2] - page_cbox[0]
+        ph = page_cbox[3] - page_cbox[1]
+        scale_x = pw / tw
+        scale_y = ph / th
+        # If vertical ink span shrank notably more than horizontal (>5% aspect drift),
+        # keep horizontal scale so a clipped footer doesn't pull top fields upward!
+        if abs(scale_y - scale_x) > 0.05 and scale_y < scale_x:
+            safe_page_cbox = (
+                page_cbox[0],
+                page_cbox[1],
+                page_cbox[2],
+                min(0.995, page_cbox[1] + th * scale_x),
+            )
+
     results: dict[str, CropBytesResult] = {}
     for field_name, spec in page_spec.items():
         if fields is not None and field_name not in fields:
@@ -215,14 +468,32 @@ def extract_template_crops(
             float(raw_bbox[2]),
             float(raw_bbox[3]),
         )
-        effective_bbox = (
-            map_bbox_to_content_box(bbox, tpl_cbox, page_cbox)
-            if (tpl_cbox and page_cbox)
-            else bbox
-        )
+
+        # Tier 2 baseline registration
+        if tpl_banners and page_banners:
+            effective_bbox = _map_bbox_with_banner_y(
+                bbox, tpl_banners, page_banners, tpl_cbox, safe_page_cbox
+            )
+        elif tpl_frame and page_frame and field_name != "control_number":
+            effective_bbox = map_bbox_to_content_box(bbox, tpl_frame, page_frame)
+        elif tpl_cbox and safe_page_cbox:
+            effective_bbox = map_bbox_to_content_box(bbox, tpl_cbox, safe_page_cbox)
+        else:
+            effective_bbox = bbox
+
+        # Tier 1 exact PDF text-layer override (handles ANY revision / margin / scale!)
+        if text_lines:
+            anchored = _anchor_bbox_from_text_lines(spec, effective_bbox, text_lines)
+            if anchored is not None:
+                effective_bbox = anchored
+
+        # Tier 3 downward value-zone framing so strokes below the baseline aren't clipped
+        if spec.get("value_below"):
+            effective_bbox = refine_bbox_for_value_below(image, effective_bbox)
+
         crop_img = crop_normalized_region(image, effective_bbox)
         enhanced_bytes: bytes | None = None
-        if spec.get("red_boost"):
+        if spec.get("red_boost") or spec.get("red_ink_boost"):
             enhanced_bytes = image_to_png_bytes(boost_red_ink(crop_img))
         results[field_name] = CropBytesResult(
             field=field_name,
@@ -247,7 +518,14 @@ def extract_dynamic_crops(
             x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
         if x2 <= x1 or y2 <= y1:
             continue
-        padded = clamp_padded_bbox((x1, y1, x2, y2), pad=pad)
+        # If VLM drew a thin box hugging a label, expand generously downward to include value (#29)
+        extra_down = 0.018 if (y2 - y1) < 0.045 else 0.004
+        padded = (
+            max(0.0, min(0.99, x1 - pad)),
+            max(0.0, min(0.99, y1 - pad * 0.5)),
+            max(0.01, min(1.0, x2 + pad)),
+            max(0.01, min(1.0, y2 + pad + extra_down)),
+        )
         crop_img = crop_normalized_region(image, padded)
         results[field_name] = CropBytesResult(
             field=field_name,

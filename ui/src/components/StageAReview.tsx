@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { copyTextToClipboard } from "../api";
 import type {
   FieldCropMeta,
   InspectionCase,
@@ -15,7 +16,7 @@ interface StageAReviewProps {
   activePortalPage?: string;
   onPatchStageA: (patch: Record<string, unknown>) => void;
   onFocusCrop?: (crop: FieldCropMeta, label: string) => void;
-  onJumpToDocument?: (documentId: string, label: string) => void;
+  onJumpToDocument?: (documentId: string, pageIndex: number, label: string) => void;
 }
 
 type StageATab = "A1" | "A2" | "A3" | "A4" | "RECEIPTS";
@@ -54,6 +55,36 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
   const [overrideComplaint, setOverrideComplaint] = useState(
     a.police_complaint_number_override !== null
   );
+  const [copiedKey, setCopiedKey] = useState<string>("");
+
+  const handleCopyComment = async (key: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1500);
+    }
+  };
+
+  const docPageCount = (docId: string): number =>
+    caseData.documents.find((d) => d.document_id === docId)?.page_count ?? 1;
+
+  const tr13aDoc = caseData.documents.find((d) => d.kind.startsWith("TR-13A"));
+
+  const handleJumpNote = (
+    cropKey: "repairs_explanation" | "part4_repairs_inspected",
+    fallbackPageIndex: number,
+    label: string
+  ) => {
+    const crop = caseData.crops[cropKey];
+    if (crop && onFocusCrop) {
+      onFocusCrop(crop, label);
+      return;
+    }
+    if (tr13aDoc && onJumpToDocument) {
+      const clampedPage = Math.min(fallbackPageIndex, Math.max(0, tr13aDoc.page_count - 1));
+      onJumpToDocument(tr13aDoc.document_id, clampedPage, label);
+    }
+  };
 
   useEffect(() => {
     if (activePortalPage && ["A1", "A2", "A3", "A4"].includes(activePortalPage)) {
@@ -558,11 +589,15 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                                     onClick={() =>
                                       onJumpToDocument(
                                         row.matched_receipt!.source_document_id,
+                                        row.matched_receipt!.source_page_index ?? 0,
                                         row.matched_receipt!.part_name
                                       )
                                     }
                                   >
-                                    View Receipt PDF
+                                    {docPageCount(row.matched_receipt.source_document_id) > 1 ||
+                                    (row.matched_receipt.source_page_index ?? 0) > 0
+                                      ? `View Receipt PDF (p. ${(row.matched_receipt.source_page_index ?? 0) + 1})`
+                                      : "View Receipt PDF"}
                                   </button>
                                 </div>
                               )}
@@ -624,10 +659,17 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                             type="button"
                             style={{ fontSize: 10, padding: "1px 5px", marginLeft: 6 }}
                             onClick={() =>
-                              onJumpToDocument(item.source_document_id, item.part_name)
+                              onJumpToDocument(
+                                item.source_document_id,
+                                item.source_page_index ?? 0,
+                                item.part_name
+                              )
                             }
                           >
-                            View PDF
+                            {docPageCount(item.source_document_id) > 1 ||
+                            (item.source_page_index ?? 0) > 0
+                              ? `View PDF (p. ${(item.source_page_index ?? 0) + 1})`
+                              : "View PDF"}
                           </button>
                         )}
                       </li>
@@ -638,17 +680,80 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </>
           )}
 
-          <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <strong>TR-13A Repair Notes (Reference)</strong>
-            <div className="muted">Part 2 Explanation:</div>
-            <div>{a.tr13a_repairs_explanation || <em>(None extracted)</em>}</div>
-            {a.tr13a_part4_repairs_inspected && (
-              <>
-                <div className="muted" style={{ marginTop: 4 }}>
-                  Part 4 Mechanic Inspected:
+          <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="notes-section-header">TR-13A Repair Notes (Reference)</div>
+
+            <div className="note-entry">
+              <div className="note-entry-header">
+                <span className="note-location-badge">TR-13A Page 1 · Part 2 Explanation</span>
+                <div className="note-entry-actions">
+                  <button
+                    type="button"
+                    className={`copy-btn ${copiedKey === "part2" ? "copied" : ""}`}
+                    disabled={!a.tr13a_repairs_explanation.trim()}
+                    onClick={() => void handleCopyComment("part2", a.tr13a_repairs_explanation)}
+                  >
+                    {copiedKey === "part2" ? "✓ Copied" : "Copy"}
+                  </button>
+                  {(caseData.crops.repairs_explanation || tr13aDoc) &&
+                    (onFocusCrop || onJumpToDocument) && (
+                      <button
+                        type="button"
+                        style={{ fontSize: 10, padding: "2px 6px" }}
+                        onClick={() =>
+                          handleJumpNote(
+                            "repairs_explanation",
+                            0,
+                            "TR-13A Part 2 Repair Explanation"
+                          )
+                        }
+                      >
+                        View in PDF (p. 1)
+                      </button>
+                    )}
                 </div>
-                <div>{a.tr13a_part4_repairs_inspected}</div>
-              </>
+              </div>
+              <div className="note-entry-body">
+                {a.tr13a_repairs_explanation || <em className="muted">(None extracted)</em>}
+              </div>
+            </div>
+
+            {a.tr13a_part4_repairs_inspected && (
+              <div className="note-entry">
+                <div className="note-entry-header">
+                  <span className="note-location-badge">
+                    TR-13A Page 3 · Part 4 Mechanic Inspected
+                  </span>
+                  <div className="note-entry-actions">
+                    <button
+                      type="button"
+                      className={`copy-btn ${copiedKey === "part4" ? "copied" : ""}`}
+                      onClick={() =>
+                        void handleCopyComment("part4", a.tr13a_part4_repairs_inspected)
+                      }
+                    >
+                      {copiedKey === "part4" ? "✓ Copied" : "Copy"}
+                    </button>
+                    {(caseData.crops.part4_repairs_inspected || tr13aDoc) &&
+                      (onFocusCrop || onJumpToDocument) && (
+                        <button
+                          type="button"
+                          style={{ fontSize: 10, padding: "2px 6px" }}
+                          onClick={() =>
+                            handleJumpNote(
+                              "part4_repairs_inspected",
+                              2,
+                              "TR-13A Part 4 Mechanic Inspected"
+                            )
+                          }
+                        >
+                          View in PDF (p. 3)
+                        </button>
+                      )}
+                  </div>
+                </div>
+                <div className="note-entry-body">{a.tr13a_part4_repairs_inspected}</div>
+              </div>
             )}
           </div>
         </div>

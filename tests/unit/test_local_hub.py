@@ -220,7 +220,15 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
                     },
                 },
             },
-            # Parts Receipt (donor VIN -> routes to Unassigned Receipts tray!)
+            # Multi-page Parts Receipt PDF (page 0 = Bumper, page 1 = Hood) -> routes to tray (#28)!
+            {
+                "kind": "Receipt",
+                "fields": {
+                    "seller": "LKQ Salvage",
+                    "donor_vins": ["1FAFP40481F192837"],
+                    "parts": [{"part_name": "Front Bumper", "seller": "LKQ Salvage"}],
+                },
+            },
             {
                 "kind": "Receipt",
                 "fields": {
@@ -265,7 +273,7 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
             files=[
                 ("files", ("tr13a.pdf", _make_pdf_bytes("A"), "application/pdf")),
                 ("files", ("title.pdf", _make_pdf_bytes("T"), "application/pdf")),
-                ("files", ("receipt.pdf", _make_pdf_bytes("R"), "application/pdf")),
+                ("files", ("receipt.pdf", _make_pdf_bytes("R", page_count=2), "application/pdf")),
             ],
         )
         assert resp.status_code == 200
@@ -296,22 +304,38 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         assert recon_before.status_code == 200
         assert recon_before.json()["missing_count"] >= 1
 
-        # Assign receipt to Stage A case
+        # Assign receipt to Stage A case and verify multi-page source_page_index preserved (#28)
         assign = client.post(
             f"/api/cases/{case_id}/assign-receipt", json={"receipt_id": receipt_id}
         )
         assert assign.status_code == 200
-        assert len(assign.json()["stage_a"]["receipt_parts"]) == 1
+        assigned_parts = assign.json()["stage_a"]["receipt_parts"]
+        assert len(assigned_parts) == 2
+        assert assigned_parts[0]["source_page_index"] == 0
+        assert assigned_parts[1]["source_page_index"] == 1
         _next_of_type(ws_desktop, "case_updated")
         _next_of_type(ws_ext, "case_updated")
         _next_of_type(ws_desktop, "unassigned_receipts_updated")
         _next_of_type(ws_ext, "unassigned_receipts_updated")
 
-        # After receipt assignment, "Hood Assembly" matches "Replaced hood" (#22)
+        # After receipt assignment, "Hood Assembly" on page 2 matches "Replaced hood" (#22, #28)
         recon_after = client.get(f"/api/cases/{case_id}/receipt-reconciliation")
         assert recon_after.status_code == 200
-        assert recon_after.json()["missing_count"] == 0
-        assert recon_after.json()["matched_count"] >= 1
+        recon_json = recon_after.json()
+        assert recon_json["missing_count"] == 0
+        assert recon_json["matched_count"] >= 1
+        assert recon_json["rows"][0]["matched_receipt"]["source_page_index"] == 1
+
+        # Theme update in HubConfig syncs immediately over WebSocket (#32)
+        hub_cfg = client.get("/api/config/hub").json()
+        hub_cfg["ui_theme"] = "vscode-blue"
+        theme_resp = client.put("/api/config/hub", json=hub_cfg)
+        assert theme_resp.status_code == 200
+        assert theme_resp.json()["ui_theme"] == "vscode-blue"
+        ev_theme_d, _ = _next_of_type(ws_desktop, "hub_config_updated")
+        ev_theme_e, _ = _next_of_type(ws_ext, "hub_config_updated")
+        assert ev_theme_d["payload"]["hub_config"]["ui_theme"] == "vscode-blue"
+        assert ev_theme_e["payload"]["hub_config"]["ui_theme"] == "vscode-blue"
 
         # Inline edit phone quick-paste syncs to both clients
         patch = client.patch(

@@ -23,7 +23,7 @@ IMPORTANT:
 - "Owner's name and driver's license number or ID number" share ONE box. Copy the exact combined string into "owner_name_and_dln_raw", AND also separate them into "owner_name" and "dln_raw" if visible.
 - Older TR-13A revisions include a printed Owner Phone Number box; Rev. 08/26 does NOT. Extract "owner_phone" if printed, handwritten in a box, or written in the margin; otherwise "".
 - If a 2-letter US state code is written next to "Current title number:", put it in "title_state"; otherwise "".
-- If this is an OLDER TR-13A revision (not Rev. 08/26), optionally include normalized [x1, y1, x2, y2] (0.0 to 1.0) "bboxes" around key fields ("owner_name_and_dln", "title_number", "vin", "owner_street").
+- If this is an OLDER TR-13A revision (not Rev. 08/26), include normalized [x1, y1, x2, y2] (0.0 to 1.0) "bboxes" for key fields ("owner_name_and_dln", "title_number", "owner_street", "owner_city", "owner_state", "owner_zip", "vin", "year", "make", "model", "dealer_number"). IMPORTANT: each bbox MUST cover BOTH the printed field label AND the handwritten/typed VALUE sitting below it (not just the label text).
 - Do NOT guess missing fields; leave them empty string "".
 Return ONLY valid JSON:
 {
@@ -157,7 +157,7 @@ Return ONLY valid JSON:
 }"""
 
 VEHICLE_TITLE_PROMPT = """Extract key salvage vehicle title details from this title document.
-For "bboxes", return normalized [x1, y1, x2, y2] coordinates (0.0 to 1.0) around where you found the issuing state header/name ("title_state"), the VIN ("vin"), and the title number ("title_number").
+For "bboxes", return normalized [x1, y1, x2, y2] coordinates (0.0 to 1.0) covering BOTH the printed label AND the actual VALUE where you found the issuing state header/name ("title_state"), the VIN ("vin"), and the title number ("title_number") — do not box only the label.
 Return ONLY valid JSON:
 {
   "vin": "",

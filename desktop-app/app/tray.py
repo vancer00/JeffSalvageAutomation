@@ -1,30 +1,78 @@
-"""Desktop Companion lifecycle controller: System Tray minimize + End Shift wipe (Issue #13)."""
+"""Desktop lifecycle controller: frameless chrome, System Tray & End Shift (#13, #27, #31)."""
 
 from __future__ import annotations
 
+import ctypes
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw
 
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
+RESIZE_HIT_CODES: dict[str, int] = {
+    "w": 10,   # HTLEFT
+    "e": 11,   # HTRIGHT
+    "n": 12,   # HTTOP
+    "nw": 13,  # HTTOPLEFT
+    "ne": 14,  # HTTOPRIGHT
+    "s": 15,   # HTBOTTOM
+    "sw": 16,  # HTBOTTOMLEFT
+    "se": 17,  # HTBOTTOMRIGHT
+}
+
+
+def resolve_app_asset(filename: str) -> Path | None:
+    """Locate bundled assets/ files in both source checkouts and PyInstaller frozen builds."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent.parent / "assets" / filename)
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
 
 def build_tray_icon_image(size: int = 64) -> Image.Image:
-    """Generate a crisp high-contrast Michigan shield badge icon strictly in RAM."""
+    """Load the custom document-inspection app icon (or draw it cleanly in RAM as fallback)."""
+    png_path = resolve_app_asset("app-icon.png")
+    if png_path is not None:
+        try:
+            with Image.open(png_path) as loaded:
+                return loaded.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        except Exception:
+            pass
+
+    # In-RAM fallback matching assets/app-icon.png (folded inspection doc + green check badge)
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([4, 4, size - 4, size - 4], radius=12, fill=(29, 78, 216, 255))
+    pad = max(2, size // 16)
     draw.rounded_rectangle(
-        [10, 10, size - 10, size - 10], radius=8, outline=(255, 255, 255, 220), width=3
+        [pad, pad, size - pad, size - pad],
+        radius=max(6, size // 5),
+        fill=(23, 55, 118, 255),
+        outline=(59, 130, 246, 255),
+        width=max(1, size // 32),
     )
-    # Stylized 'J' mark in white
-    draw.rectangle([34, 18, 42, 42], fill=(255, 255, 255, 255))
-    draw.rectangle([22, 36, 42, 44], fill=(255, 255, 255, 255))
-    draw.rectangle([22, 30, 30, 44], fill=(255, 255, 255, 255))
+    draw.rectangle(
+        [int(size * 0.22), int(size * 0.16), int(size * 0.72), int(size * 0.84)],
+        fill=(248, 250, 252, 255),
+    )
+    draw.rectangle(
+        [int(size * 0.28), int(size * 0.26), int(size * 0.56), int(size * 0.32)],
+        fill=(37, 99, 235, 255),
+    )
+    cx, cy, br = int(size * 0.72), int(size * 0.72), max(6, int(size * 0.19))
+    draw.ellipse([cx - br, cy - br, cx + br, cy + br], fill=(22, 163, 74, 255))
     return img
 
 
 class DesktopLifecycleController:
-    """Coordinates WebView2 window hiding, System Tray actions, and End Shift session purge."""
+    """Coordinates frameless WebView2 window controls, System Tray, and End Shift purge."""
 
     def __init__(
         self,
@@ -35,6 +83,7 @@ class DesktopLifecycleController:
         self._shutdown_server_callback = shutdown_server_callback
         self.allow_exit: bool = False
         self.window_hidden: bool = False
+        self.is_maximized: bool = False
         self.purged_on_exit: bool = False
         self._window: Any = None
         self._tray_icon: Any = None
@@ -44,6 +93,149 @@ class DesktopLifecycleController:
 
     def attach_tray(self, tray_icon: Any) -> None:
         self._tray_icon = tray_icon
+
+    def _get_winforms_form(self) -> Any:
+        """Retrieve the underlying pywebview WinForms BrowserForm if running on Windows."""
+        if sys.platform != "win32" or self._window is None:
+            return None
+        try:
+            from webview.platforms.winforms import BrowserView
+
+            uid = getattr(self._window, "uid", None)
+            if uid and uid in BrowserView.instances:
+                return BrowserView.instances[uid]
+        except Exception:
+            return None
+        return None
+
+    def configure_native_window(self) -> None:
+        """Apply custom taskbar icon and taskbar-safe MaximizedBounds on Windows (#27, #31)."""
+        form = self._get_winforms_form()
+        if form is None:
+            return
+        try:
+            import System.Drawing as Drawing  # type: ignore[import-not-found]
+            import System.Windows.Forms as WinForms  # type: ignore[import-not-found]
+            from System import Action  # type: ignore[import-not-found]
+
+            ico_path = resolve_app_asset("app-icon.ico")
+
+            def _apply() -> None:
+                if ico_path is not None:
+                    try:
+                        form.Icon = Drawing.Icon(str(ico_path))
+                    except Exception:
+                        pass
+                try:
+                    screen = WinForms.Screen.FromHandle(form.Handle)
+                    wa = screen.WorkingArea
+                    bounds = screen.Bounds
+                    form.MaximizedBounds = Drawing.Rectangle(
+                        wa.X - bounds.X,
+                        wa.Y - bounds.Y,
+                        wa.Width,
+                        wa.Height,
+                    )
+                except Exception:
+                    pass
+
+            if getattr(form, "InvokeRequired", False):
+                form.Invoke(Action(_apply))
+            else:
+                _apply()
+        except Exception:
+            pass
+
+    def _refresh_maximized_bounds(self) -> None:
+        """Keep MaximizedBounds synced with the current monitor's WorkingArea before maximize."""
+        form = self._get_winforms_form()
+        if form is None:
+            return
+        try:
+            import System.Drawing as Drawing  # type: ignore[import-not-found]
+            import System.Windows.Forms as WinForms  # type: ignore[import-not-found]
+            from System import Action  # type: ignore[import-not-found]
+
+            def _update() -> None:
+                screen = WinForms.Screen.FromHandle(form.Handle)
+                wa = screen.WorkingArea
+                bounds = screen.Bounds
+                form.MaximizedBounds = Drawing.Rectangle(
+                    wa.X - bounds.X,
+                    wa.Y - bounds.Y,
+                    wa.Width,
+                    wa.Height,
+                )
+
+            if getattr(form, "InvokeRequired", False):
+                form.Invoke(Action(_update))
+            else:
+                _update()
+        except Exception:
+            pass
+
+    def _begin_native_hit_action(self, hit_code: int) -> bool:
+        """Hand off mouse drag or edge resize cleanly to Windows Win32 DWM."""
+        if sys.platform != "win32":
+            return False
+        form = self._get_winforms_form()
+        if form is None:
+            return False
+        try:
+            from System import Action  # type: ignore[import-not-found]
+
+            def _run() -> None:
+                hwnd = form.Handle.ToInt32()
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                user32.ReleaseCapture()
+                user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_code, 0)
+
+            form.BeginInvoke(Action(_run))
+            return True
+        except Exception:
+            return False
+
+    def start_native_drag(self) -> bool:
+        return self._begin_native_hit_action(HTCAPTION)
+
+    def start_native_resize(self, edge: str) -> bool:
+        hit_code = RESIZE_HIT_CODES.get(edge.lower())
+        if hit_code is None:
+            return False
+        return self._begin_native_hit_action(hit_code)
+
+    def handle_window_maximized(self) -> None:
+        self.is_maximized = True
+
+    def handle_window_restored(self) -> None:
+        self.is_maximized = False
+
+    def minimize_window(self) -> None:
+        if self._window is not None and hasattr(self._window, "minimize"):
+            try:
+                self._window.minimize()
+            except Exception:
+                pass
+
+    def toggle_maximize_window(self) -> bool:
+        if self._window is None:
+            return False
+        if self.is_maximized:
+            if hasattr(self._window, "restore"):
+                try:
+                    self._window.restore()
+                except Exception:
+                    pass
+            self.is_maximized = False
+        else:
+            self._refresh_maximized_bounds()
+            if hasattr(self._window, "maximize"):
+                try:
+                    self._window.maximize()
+                except Exception:
+                    pass
+            self.is_maximized = True
+        return self.is_maximized
 
     def handle_window_closing(self) -> bool:
         """Intercept window 'X' button: minimize to System Tray unless End Shift & Quit triggered.
@@ -63,7 +255,7 @@ class DesktopLifecycleController:
         if self._window is not None:
             if hasattr(self._window, "show"):
                 self._window.show()
-            if hasattr(self._window, "restore"):
+            if hasattr(self._window, "restore") and not self.is_maximized:
                 try:
                     self._window.restore()
                 except Exception:

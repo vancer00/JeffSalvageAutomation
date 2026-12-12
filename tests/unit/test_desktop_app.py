@@ -30,6 +30,8 @@ class FakeWindow:
     def __init__(self) -> None:
         self.hidden = False
         self.destroyed = False
+        self.minimized = False
+        self.maximized = False
         self.shown_count = 0
 
     def hide(self) -> None:
@@ -38,6 +40,16 @@ class FakeWindow:
     def show(self) -> None:
         self.hidden = False
         self.shown_count += 1
+
+    def minimize(self) -> None:
+        self.minimized = True
+
+    def maximize(self) -> None:
+        self.maximized = True
+
+    def restore(self) -> None:
+        self.maximized = False
+        self.minimized = False
 
     def destroy(self) -> None:
         self.destroyed = True
@@ -78,6 +90,16 @@ def test_close_x_minimizes_to_tray_and_end_shift_wipes_and_exits() -> None:
     assert win.hidden is False
     assert win.shown_count == 1
 
+    # Custom titlebar minimize & maximize/restore toggles (#27)
+    ctrl.minimize_window()
+    assert win.minimized is True
+    assert ctrl.toggle_maximize_window() is True
+    assert win.maximized is True
+    assert ctrl.is_maximized is True
+    assert ctrl.toggle_maximize_window() is False
+    assert win.maximized is False
+    assert ctrl.is_maximized is False
+
     # Clicking "End Shift & Quit" purges local session, stops tray, destroys window, exits hub
     removed = ctrl.end_shift_and_quit()
     assert removed == 3
@@ -93,6 +115,8 @@ def test_tray_icon_generated_in_ram() -> None:
     img = tray_mod.build_tray_icon_image(64)
     assert img.size == (64, 64)
     assert img.mode == "RGBA"
+    assert tray_mod.resolve_app_asset("app-icon.ico") is not None
+    assert tray_mod.resolve_app_asset("app-icon.png") is not None
 
 
 def test_desktop_main_loads_as_toplevel_script_like_pyinstaller() -> None:

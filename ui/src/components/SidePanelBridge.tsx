@@ -5,6 +5,8 @@ import type { DateFormat, FieldMappingRecipe, InspectionCase, PortalMappings } f
 interface SidePanelBridgeProps {
   activeCase: InspectionCase | null;
   portalMappings: PortalMappings;
+  forceMappingMode?: boolean;
+  onMappingModeChange?: (open: boolean) => void;
   onDetectedPageChange: (pageId: string) => void;
   onMappingsUpdated: (mappings: PortalMappings) => void;
 }
@@ -192,6 +194,8 @@ async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = fal
 export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   activeCase,
   portalMappings,
+  forceMappingMode = false,
+  onMappingModeChange,
   onDetectedPageChange,
   onMappingsUpdated
 }) => {
@@ -206,6 +210,17 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   const [statusIsError, setStatusIsError] = useState<boolean>(false);
 
   const isExtensionEnv = Boolean(window.chrome?.tabs);
+
+  useEffect(() => {
+    if (forceMappingMode) {
+      setMappingMode(true);
+    }
+  }, [forceMappingMode]);
+
+  const setMappingOpen = (open: boolean) => {
+    setMappingMode(open);
+    onMappingModeChange?.(open);
+  };
 
   const handleFillPage = useCallback(
     async (targetPageId?: string, isAuto = false) => {
@@ -446,28 +461,43 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   const allPages = { ...STAGE_A_FIELDS, ...STAGE_B_FIELDS };
   const currentFields = allPages[mapPageId] ?? [];
   const currentMapped = portalMappings.pages[mapPageId]?.fields ?? {};
+  const hasAnyMappedFields = Object.values(portalMappings.pages ?? {}).some(
+    (p) => Object.keys(p?.fields ?? {}).length > 0
+  );
+  // Once connected & mapped, hide setup/mapping chrome so only Fill Page + Auto-fill appear (#34)
+  const isStreamlinedReady = tabConnected && hasAnyMappedFields && !mappingMode;
 
   return (
     <div className="sidepanel-bar">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <strong>State Portal Filler</strong>
-          <span className={`pill ${tabConnected ? "pill-ready" : "pill-waking"}`}>
-            {tabConnected ? "Tab Connected" : "Not Connected"}
-          </span>
-          {detectedPage && <span className="pill pill-stage-a">{detectedPage}</span>}
-        </div>
-        <div style={{ display: "flex", gap: 4 }}>
-          {!tabConnected && (
-            <button type="button" onClick={() => void connectPortalTab()}>
-              Connect Tab
+      {!isStreamlinedReady && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 6,
+            flexWrap: "wrap"
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+            <strong>State Portal Filler</strong>
+            <span className={`pill ${tabConnected ? "pill-ready" : "pill-waking"}`}>
+              {tabConnected ? "Tab Connected" : "Not Connected"}
+            </span>
+            {detectedPage && <span className="pill pill-stage-a">{detectedPage}</span>}
+          </div>
+          <div style={{ display: "flex", gap: 4 }}>
+            {!tabConnected && (
+              <button type="button" onClick={() => void connectPortalTab()}>
+                Connect Tab
+              </button>
+            )}
+            <button type="button" onClick={() => setMappingOpen(!mappingMode)}>
+              {mappingMode ? "Done Mapping" : "Map Fields"}
             </button>
-          )}
-          <button type="button" onClick={() => setMappingMode((m) => !m)}>
-            {mappingMode ? "Done Mapping" : "Map Fields"}
-          </button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
         <button
@@ -494,7 +524,22 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           className={statusIsError ? "flag-box flag-error" : "muted"}
           style={statusIsError ? undefined : { color: "var(--primary)", fontWeight: 600 }}
         >
-          {statusMsg}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span>{statusMsg}</span>
+            {statusIsError && isStreamlinedReady && statusMsg.includes("No fields mapped") && (
+              <button
+                type="button"
+                style={{ fontSize: 10, padding: "2px 6px" }}
+                onClick={() => {
+                  const target = detectedPage || (activeCase?.stage === "stage_b" ? "B1" : "A1");
+                  setMapPageId(target);
+                  setMappingOpen(true);
+                }}
+              >
+                Map {detectedPage || (activeCase?.stage === "stage_b" ? "B1" : "A1")}
+              </button>
+            )}
+          </div>
         </div>
       )}
 

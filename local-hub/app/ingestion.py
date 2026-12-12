@@ -49,26 +49,50 @@ class WorkerClientProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def render_pdf_pages_rgb(
+def render_pdf_pages_with_text(
     file_bytes: bytes, filename: str = "", dpi: int = 300
-) -> list[Image.Image]:
-    """Render PDF (via PyMuPDF in full RGB color) or open image bytes directly."""
+) -> list[tuple[Image.Image, list[dict[str, Any]]]]:
+    """Render PDF pages in RGB AND extract normalized embedded text lines in one pass (#29)."""
     lower = (filename or "").lower()
     if lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")) or not (
         file_bytes[:4] == b"%PDF"
     ):
         img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-        return [img]
+        return [(img, [])]
 
-    images: list[Image.Image] = []
+    pages_out: list[tuple[Image.Image, list[dict[str, Any]]]] = []
     zoom = dpi / 72.0
     mat = pymupdf.Matrix(zoom, zoom)
     with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
         for page in doc:
             pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            images.append(img)
-    return images
+            w_pt = max(1.0, float(page.rect.width))
+            h_pt = max(1.0, float(page.rect.height))
+            text_lines: list[dict[str, Any]] = []
+            try:
+                for block in page.get_text("dict").get("blocks", []):
+                    for ln in block.get("lines", []):
+                        txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+                        if txt and "bbox" in ln:
+                            x0, y0, x1, y1 = ln["bbox"]
+                            text_lines.append(
+                                {
+                                    "text": txt,
+                                    "bbox": (x0 / w_pt, y0 / h_pt, x1 / w_pt, y1 / h_pt),
+                                }
+                            )
+            except Exception:
+                text_lines = []
+            pages_out.append((img, text_lines))
+    return pages_out
+
+
+def render_pdf_pages_rgb(
+    file_bytes: bytes, filename: str = "", dpi: int = 300
+) -> list[Image.Image]:
+    """Render PDF (via PyMuPDF in full RGB color) or open image bytes directly."""
+    return [img for img, _ in render_pdf_pages_with_text(file_bytes, filename=filename, dpi=dpi)]
 
 
 class HttpWorkerClient:
@@ -273,6 +297,19 @@ class IngestionPipeline:
             await on_gpu_status("manual")
         return False
 
+    async def probe_worker_status(
+        self,
+        on_gpu_status: GpuStatusCallback | None = None,
+    ) -> bool:
+        """Fast non-blocking /health probe without WoL wait (for live Server Connected pill)."""
+        online = await self._worker.check_health()
+        new_status: GpuStatus = "ready" if online else "offline"
+        if new_status != self.gpu_status:
+            self.gpu_status = new_status
+            if on_gpu_status:
+                await on_gpu_status(new_status)
+        return online
+
     def _save_template_crops(
         self,
         case_id: str,
@@ -280,6 +317,7 @@ class IngestionPipeline:
         page_index: int,
         image: Image.Image,
         kind: DocumentKind,
+        text_lines: list[dict[str, Any]] | None = None,
     ) -> dict[str, FieldCropMeta]:
         crops_meta: dict[str, FieldCropMeta] = {}
         template_map: dict[str, tuple[str, int]] = {
@@ -292,7 +330,9 @@ class IngestionPipeline:
             return crops_meta
 
         tpl_name, tpl_page = template_map[kind]
-        sliced = extract_template_crops(image, tpl_name, page_index=tpl_page)
+        sliced = extract_template_crops(
+            image, tpl_name, page_index=tpl_page, text_lines=text_lines
+        )
         for field_name, res in sliced.items():
             rel_crop = f"cases/{case_id}/crops/{doc_id}_p{page_index}_{field_name}.png"
             self._store.save_asset_bytes(rel_crop, res.png_bytes)
@@ -353,6 +393,7 @@ class IngestionPipeline:
         kind: DocumentKind,
         fields: dict[str, Any],
         doc_id: str,
+        page_index: int = 0,
     ) -> None:
         if kind == "TR-13A_P1":
             if fields.get("owner_name"):
@@ -430,6 +471,7 @@ class IngestionPipeline:
                             seller=str(item.get("seller", "")),
                             invoice_or_donor_vin=str(item.get("invoice_or_donor_vin", "")),
                             source_document_id=doc_id,
+                            source_page_index=page_index,
                         )
                     )
             if fields.get("owner_phone") and not stage_a.owner_phone:
@@ -491,7 +533,9 @@ class IngestionPipeline:
         worker_online = await self.ensure_worker_ready(on_gpu_status)
         case_id = f"case-{uuid.uuid4().hex[:8]}"
 
-        page_results: list[tuple[str, str, int, Image.Image, DocumentKind, dict[str, Any]]] = []
+        page_results: list[
+            tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
+        ] = []
         documents: list[DocumentArtifact] = []
         total_files = max(1, len(files))
 
@@ -499,11 +543,11 @@ class IngestionPipeline:
             doc_id = f"doc-{uuid.uuid4().hex[:8]}"
             safe_name = Path(filename or "upload.pdf").name
             self._store.save_asset_bytes(f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes)
-            pages = render_pdf_pages_rgb(raw_bytes, safe_name, dpi=self._dpi)
+            pages = render_pdf_pages_with_text(raw_bytes, safe_name, dpi=self._dpi)
             page_urls: list[str] = []
             doc_kind: DocumentKind = "Unknown"
 
-            for pg_idx, img in enumerate(pages):
+            for pg_idx, (img, text_lines) in enumerate(pages):
                 if on_progress:
                     frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
                     await on_progress(
@@ -526,7 +570,7 @@ class IngestionPipeline:
 
                 if pg_idx == 0:
                     doc_kind = kind
-                page_results.append((doc_id, safe_name, pg_idx, img, kind, fields))
+                page_results.append((doc_id, safe_name, pg_idx, img, text_lines, kind, fields))
 
             documents.append(
                 DocumentArtifact(
@@ -540,17 +584,21 @@ class IngestionPipeline:
             if on_progress:
                 await on_progress(case_id, f"Processed {safe_name}", (file_idx + 1) / total_files)
 
-        has_tr13b = any(k == "TR-13B" for _, _, _, _, k, _ in page_results)
+        has_tr13b = any(k == "TR-13B" for _, _, _, _, _, k, _ in page_results)
         has_tr13a = any(
-            k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, k, _ in page_results
+            k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, _, k, _ in page_results
         )
         stage = "stage_b" if (has_tr13b and not has_tr13a) else "stage_a"
 
         crops: dict[str, FieldCropMeta] = {}
         if stage == "stage_b":
             merged_fields: dict[str, Any] = {}
-            for doc_id, _, pg_idx, img, kind, fields in page_results:
-                crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
+                crops.update(
+                    self._save_template_crops(
+                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                    )
+                )
                 if kind == "TR-13B":
                     merged_fields.update(fields)
             stage_b = self._build_stage_b_from_fields(merged_fields)
@@ -570,8 +618,14 @@ class IngestionPipeline:
             )
         else:
             stage_a = StageAData()
-            for doc_id, _, pg_idx, img, kind, fields in page_results:
-                crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
+                crops.update(
+                    self._save_template_crops(
+                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                    )
+                )
+                rev_str = str(fields.get("form_revision", "") or "").strip().lower()
+                is_non_0826 = bool(rev_str) and "08/26" not in rev_str
                 if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
                     dyn_crops = self._save_dynamic_crops(
                         case_id, doc_id, pg_idx, img, fields["bboxes"]
@@ -582,9 +636,11 @@ class IngestionPipeline:
                             crops["title_state"] = dyn_crops["title_state"]
                         for k, meta in dyn_crops.items():
                             crops.setdefault(k, meta)
-                    elif kind == "TR-13A_P1" and fields.get("form_revision") == "old":
+                    elif kind == "TR-13A_P1" and is_non_0826 and not text_lines:
                         crops.update(dyn_crops)
-                self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+                self._apply_extracted_to_stage_a(
+                    stage_a, kind, fields, doc_id, page_index=pg_idx
+                )
                 if (
                     kind == "TR-13A_P1"
                     and not fields.get("title_state_inferred", True)
@@ -641,9 +697,9 @@ class IngestionPipeline:
         total_files = max(1, len(files))
         for file_idx, (filename, raw_bytes) in enumerate(files):
             safe_name = Path(filename or "upload.pdf").name
-            pages = render_pdf_pages_rgb(raw_bytes, safe_name, dpi=self._dpi)
+            pages = render_pdf_pages_with_text(raw_bytes, safe_name, dpi=self._dpi)
             page_entries = []
-            for pg_idx, img in enumerate(pages):
+            for pg_idx, (img, text_lines) in enumerate(pages):
                 if on_progress:
                     frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
                     await on_progress(
@@ -659,9 +715,9 @@ class IngestionPipeline:
                 else:
                     kind = _guess_kind_offline(safe_name, pg_idx, len(pages))
                     fields = {}
-                page_entries.append((pg_idx, img, png_bytes, kind, fields))
+                page_entries.append((pg_idx, img, text_lines, png_bytes, kind, fields))
 
-            primary_kind: DocumentKind = page_entries[0][3] if page_entries else "Unknown"
+            primary_kind: DocumentKind = page_entries[0][4] if page_entries else "Unknown"
             parsed_docs.append(
                 {
                     "filename": safe_name,
@@ -697,11 +753,15 @@ class IngestionPipeline:
                 page_urls: list[str] = []
                 crops: dict[str, FieldCropMeta] = {}
                 merged: dict[str, Any] = {}
-                for pg_idx, img, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, text_lines, png_bytes, kind, fields in page_entries:
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
-                    crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                    crops.update(
+                        self._save_template_crops(
+                            case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                        )
+                    )
                     merged.update(fields)
                 stage_b = self._build_stage_b_from_fields(merged)
                 case = InspectionCase(
@@ -738,21 +798,30 @@ class IngestionPipeline:
                 page_urls = []
                 crops = {}
                 stage_a = StageAData()
-                for pg_idx, img, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, text_lines, png_bytes, kind, fields in page_entries:
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
-                    crops.update(self._save_template_crops(case_id, doc_id, pg_idx, img, kind))
+                    crops.update(
+                        self._save_template_crops(
+                            case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                        )
+                    )
+                    rev_str = str(fields.get("form_revision", "") or "").strip().lower()
+                    is_non_0826 = bool(rev_str) and "08/26" not in rev_str
                     if (
                         kind == "TR-13A_P1"
-                        and fields.get("form_revision") == "old"
+                        and is_non_0826
+                        and not text_lines
                         and isinstance(fields.get("bboxes"), dict)
                         and fields["bboxes"]
                     ):
                         crops.update(
                             self._save_dynamic_crops(case_id, doc_id, pg_idx, img, fields["bboxes"])
                         )
-                    self._apply_extracted_to_stage_a(stage_a, kind, fields, doc_id)
+                    self._apply_extracted_to_stage_a(
+                        stage_a, kind, fields, doc_id, page_index=pg_idx
+                    )
                     if (
                         kind == "TR-13A_P1"
                         and not fields.get("title_state_inferred", True)
@@ -794,7 +863,7 @@ class IngestionPipeline:
                     stage_a_by_owner[stage_a.owner_name.strip().lower()] = case
 
             elif pk == "Vehicle_Title":
-                title_fields = page_entries[0][4] if page_entries else {}
+                title_fields = page_entries[0][5] if page_entries else {}
                 t_vin = normalize_vin(str(title_fields.get("vin", ""))).normalized
                 t_owner = str(title_fields.get("owner_name", "")).strip().lower()
                 target = stage_a_by_vin.get(t_vin) or stage_a_by_owner.get(t_owner)
@@ -813,7 +882,7 @@ class IngestionPipeline:
                     f"cases/{target.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls = []
-                for pg_idx, img, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, _text_lines, png_bytes, kind, fields in page_entries:
                     rel_img = f"cases/{target.case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
@@ -826,7 +895,9 @@ class IngestionPipeline:
                         for k, meta in dyn_crops.items():
                             target.crops.setdefault(k, meta)
                     if target.stage_a:
-                        self._apply_extracted_to_stage_a(target.stage_a, kind, fields, doc_id)
+                        self._apply_extracted_to_stage_a(
+                            target.stage_a, kind, fields, doc_id, page_index=pg_idx
+                        )
                 target.documents.append(
                     DocumentArtifact(
                         document_id=doc_id,
@@ -851,7 +922,7 @@ class IngestionPipeline:
                 extracted_parts: list[ReceiptPartItem] = []
                 donor_vins: list[str] = []
                 seller_hint = ""
-                for pg_idx, _, png_bytes, _, fields in page_entries:
+                for pg_idx, _, _text_lines, png_bytes, _, fields in page_entries:
                     rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, png_bytes)
                     page_urls.append(f"/api/assets/{rel_img}")
@@ -868,6 +939,7 @@ class IngestionPipeline:
                                         part.get("invoice_or_donor_vin", "")
                                     ),
                                     source_document_id=doc_id,
+                                    source_page_index=pg_idx,
                                 )
                             )
                 rec = UnassignedReceipt(

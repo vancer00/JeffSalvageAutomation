@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { copyTextToClipboard } from "../api";
 import type {
   DateFormat,
   FieldCropMeta,
@@ -45,6 +46,15 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 }) => {
   const b: StageBData = caseData.stage_b!;
   const [tab, setTab] = useState<StageBTab>("B1");
+  const [copiedKey, setCopiedKey] = useState<string>("");
+
+  const handleCopy = async (key: string, text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1500);
+    }
+  };
 
   useEffect(() => {
     if (activePortalPage && ["B1", "B2", "B3", "B4", "B5", "B6", "B7"].includes(activePortalPage)) {
@@ -118,7 +128,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         >
           <input
             className="mono"
-            style={{ fontSize: 16, fontWeight: 700, color: "#b91c1c" }}
+            style={{ fontSize: 16, fontWeight: 700, color: "var(--danger)" }}
             value={b.control_number}
             onChange={(e) => onPatchStageB({ control_number: e.target.value.trim() })}
           />
@@ -382,6 +392,18 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Reason Given for Missing VIN Plate"
               crop={caseData.crops.missing_vin_plate_reason}
               onFocusCrop={onFocusCrop}
+              badge={
+                <button
+                  type="button"
+                  className={`copy-btn ${copiedKey === "missing_vin_reason" ? "copied" : ""}`}
+                  disabled={!b.missing_vin_plate_reason.trim()}
+                  onClick={() =>
+                    void handleCopy("missing_vin_reason", b.missing_vin_plate_reason)
+                  }
+                >
+                  {copiedKey === "missing_vin_reason" ? "✓ Copied" : "Copy"}
+                </button>
+              }
             >
               <input
                 value={b.missing_vin_plate_reason}
@@ -511,6 +533,16 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="Free-Form Comments"
             crop={caseData.crops.comments}
             onFocusCrop={onFocusCrop}
+            badge={
+              <button
+                type="button"
+                className={`copy-btn ${copiedKey === "comments" ? "copied" : ""}`}
+                disabled={!b.comments.trim()}
+                onClick={() => void handleCopy("comments", b.comments)}
+              >
+                {copiedKey === "comments" ? "✓ Copied" : "Copy"}
+              </button>
+            }
           >
             <textarea
               rows={3}

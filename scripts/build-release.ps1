@@ -41,6 +41,7 @@ Copy-Item (Join-Path $RepoRoot "QUICKSTART-JEFF.md") (Join-Path $StageDir "QUICK
 $ExtOut = Join-Path $StageDir "browser-extension"
 New-Item -ItemType Directory -Force $ExtOut | Out-Null
 Copy-Item (Join-Path $RepoRoot "browser-extension\manifest.json") (Join-Path $ExtOut "manifest.json")
+Copy-Item -Recurse (Join-Path $RepoRoot "browser-extension\icons") (Join-Path $ExtOut "icons")
 Copy-Item -Recurse (Join-Path $RepoRoot "browser-extension\src") (Join-Path $ExtOut "src")
 Copy-Item -Recurse (Join-Path $RepoRoot "browser-extension\sidepanel") (Join-Path $ExtOut "sidepanel")
 

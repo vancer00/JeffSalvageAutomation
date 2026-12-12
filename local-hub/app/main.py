@@ -135,11 +135,26 @@ def create_hub_app(
                 if any(result.values()):
                     await ws_manager.broadcast("queue_updated", _build_queue_payload())
 
+        async def _server_health_monitor() -> None:
+            while True:
+                if pipeline.gpu_status != "waking":
+                    try:
+                        await pipeline.probe_worker_status(_on_gpu_status)
+                    except Exception:
+                        pass
+                await asyncio.sleep(15)
+
         sweeper_task = asyncio.create_task(_periodic_sweeper())
+        # Only run live background polling against a real HTTP worker (never hijack test mocks)
+        health_task = (
+            asyncio.create_task(_server_health_monitor()) if worker_client is None else None
+        )
         try:
             yield
         finally:
             sweeper_task.cancel()
+            if health_task is not None:
+                health_task.cancel()
 
     app = FastAPI(
         title="JeffAutomation Local Hub",
@@ -162,6 +177,7 @@ def create_hub_app(
     app.state.pipeline = pipeline
     app.state.ws_manager = ws_manager
     app.state.on_focus_window = None
+    app.state.window_controller = None
 
     @app.post("/api/window/focus")
     async def focus_window() -> dict[str, bool]:
@@ -170,6 +186,50 @@ def create_hub_app(
             cb()
             return {"focused": True}
         return {"focused": False}
+
+    @app.post("/api/window/minimize")
+    async def minimize_window() -> dict[str, bool]:
+        ctrl = app.state.window_controller
+        if ctrl is not None and hasattr(ctrl, "minimize_window"):
+            ctrl.minimize_window()
+            return {"ok": True}
+        return {"ok": False}
+
+    @app.post("/api/window/toggle-maximize")
+    async def toggle_maximize_window() -> dict[str, Any]:
+        ctrl = app.state.window_controller
+        if ctrl is not None and hasattr(ctrl, "toggle_maximize_window"):
+            maximized = bool(ctrl.toggle_maximize_window())
+            return {"ok": True, "maximized": maximized}
+        return {"ok": False, "maximized": False}
+
+    @app.post("/api/window/close")
+    async def close_window() -> dict[str, bool]:
+        ctrl = app.state.window_controller
+        if ctrl is not None and hasattr(ctrl, "handle_window_closing"):
+            ctrl.handle_window_closing()
+            return {"ok": True}
+        return {"ok": False}
+
+    @app.get("/api/window/state")
+    async def get_window_state() -> dict[str, Any]:
+        ctrl = app.state.window_controller
+        maximized = bool(getattr(ctrl, "is_maximized", False)) if ctrl is not None else False
+        return {"desktop_controls": ctrl is not None, "maximized": maximized}
+
+    @app.post("/api/window/start-drag")
+    async def start_window_drag() -> dict[str, bool]:
+        ctrl = app.state.window_controller
+        if ctrl is not None and hasattr(ctrl, "start_native_drag"):
+            return {"ok": bool(ctrl.start_native_drag())}
+        return {"ok": False}
+
+    @app.post("/api/window/start-resize")
+    async def start_window_resize(edge: str = Query(default="se")) -> dict[str, bool]:
+        ctrl = app.state.window_controller
+        if ctrl is not None and hasattr(ctrl, "start_native_resize"):
+            return {"ok": bool(ctrl.start_native_resize(edge))}
+        return {"ok": False}
 
     @app.middleware("http")
     async def enforce_origin_guard(request: Request, call_next: Any) -> Any:
@@ -453,8 +513,14 @@ def create_hub_app(
 
     @app.put("/api/config/hub", dependencies=[Depends(verify_local_token)])
     async def put_hub_config(cfg: HubConfig) -> dict[str, Any]:
+        prev = store.load_hub_config()
         saved = store.save_hub_config(cfg).model_dump(mode="json")
-        await pipeline.ensure_worker_ready(_on_gpu_status)
+        await ws_manager.broadcast("hub_config_updated", {"hub_config": saved})
+        if (
+            prev.worker_url != cfg.worker_url
+            or prev.worker_auth_token != cfg.worker_auth_token
+        ):
+            await pipeline.probe_worker_status(_on_gpu_status)
         return saved
 
     @app.get("/api/config/portal-mappings", dependencies=[Depends(verify_local_token)])

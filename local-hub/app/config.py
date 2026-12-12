@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from shared.dates import DateFormat
+from shared.schemas import UiTheme
 
 load_dotenv()
 
@@ -43,6 +44,7 @@ class HubConfig(BaseModel):
             "lein_ncic_check_date": "DD-MM-YYYY",
         }
     )
+    ui_theme: UiTheme = "light"
 
 
 def resolve_data_dir(override: Path | None = None) -> Path:
