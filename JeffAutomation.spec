@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
 ROOT = Path(SPECPATH).resolve()
 
 datas = [
@@ -11,14 +13,19 @@ datas = [
     (str(ROOT / "local-hub" / "app"), "local-hub/app"),
     (str(ROOT / "ui" / "dist"), "ui/dist"),
 ]
+datas += collect_data_files("webview")
+datas += collect_data_files("certifi")
 
 hiddenimports = [
+    "app.tray",
     "shared",
     "shared.schemas",
     "shared.vin",
     "shared.parsers",
     "shared.dates",
     "shared.crops",
+    "dotenv",
+    "uvicorn",
     "uvicorn.logging",
     "uvicorn.loops",
     "uvicorn.loops.auto",
@@ -31,8 +38,18 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "websockets",
     "fastapi",
+    "fastapi.middleware.cors",
+    "fastapi.staticfiles",
     "starlette",
+    "starlette.staticfiles",
+    "python_multipart",
     "multipart",
+    "httpx",
+    "httpcore",
+    "anyio",
+    "anyio._backends._asyncio",
+    "pydantic",
+    "pydantic_core",
     "pymupdf",
     "PIL",
     "numpy",
@@ -40,7 +57,10 @@ hiddenimports = [
     "pystray._win32",
     "webview",
     "webview.platforms.edgechromium",
+    "clr",
+    "pythonnet",
 ]
+hiddenimports += collect_submodules("webview")
 
 a = Analysis(
     [str(ROOT / "desktop-app" / "app" / "main.py")],

@@ -83,7 +83,7 @@ class HttpWorkerClient:
         if not url:
             return False
         try:
-            async with httpx.AsyncClient(timeout=1.5) as client:
+            async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
                 resp = await client.get(f"{url}/health")
                 return resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
         except httpx.HTTPError:
@@ -100,7 +100,7 @@ class HttpWorkerClient:
         if cfg.worker_auth_token:
             headers["Authorization"] = f"Bearer {cfg.worker_auth_token}"
         data = {"kind_hint": kind_hint} if kind_hint else {}
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
             resp = await client.post(
                 f"{url}/v1/extract-page",
                 headers=headers,

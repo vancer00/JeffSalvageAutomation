@@ -160,6 +160,15 @@ def create_hub_app(
     app.state.store = store
     app.state.pipeline = pipeline
     app.state.ws_manager = ws_manager
+    app.state.on_focus_window = None
+
+    @app.post("/api/window/focus")
+    async def focus_window() -> dict[str, bool]:
+        cb = app.state.on_focus_window
+        if callable(cb):
+            cb()
+            return {"focused": True}
+        return {"focused": False}
 
     @app.middleware("http")
     async def enforce_origin_guard(request: Request, call_next: Any) -> Any:

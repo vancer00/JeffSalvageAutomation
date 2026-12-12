@@ -15,7 +15,10 @@ import pystray
 import uvicorn
 import webview
 
-from .tray import DesktopLifecycleController, build_tray_icon_image
+try:
+    from .tray import DesktopLifecycleController, build_tray_icon_image
+except ImportError:
+    from app.tray import DesktopLifecycleController, build_tray_icon_image
 
 SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
 HUB_HOST = "127.0.0.1"
@@ -62,22 +65,24 @@ def acquire_single_instance_lock(mutex_name: str = SINGLE_INSTANCE_MUTEX) -> tup
 def signal_existing_instance_to_focus() -> bool:
     """Ask the running tray instance on 127.0.0.1:47821 to restore its Desktop Companion window."""
     try:
-        resp = httpx.post(f"{HUB_URL}/api/window/focus", timeout=2.0)
-        return resp.status_code == 200
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            resp = client.post(f"{HUB_URL}/api/window/focus")
+            return resp.status_code == 200
     except httpx.HTTPError:
         return False
 
 
 def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{HUB_URL}/api/health", timeout=0.5)
-            if resp.status_code == 200:
-                return True
-        except httpx.HTTPError:
-            pass
-        time.sleep(0.15)
+    with httpx.Client(trust_env=False, timeout=0.5) as client:
+        while time.monotonic() < deadline:
+            try:
+                resp = client.get(f"{HUB_URL}/api/health")
+                if resp.status_code == 200:
+                    return True
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.15)
     return False
 
 
@@ -97,6 +102,7 @@ def main() -> int:
         port=HUB_PORT,
         log_level="warning",
         access_log=False,
+        log_config=None,
     )
     server = uvicorn.Server(uvicorn_cfg)
 
@@ -107,11 +113,7 @@ def main() -> int:
         purge_callback=store.purge_all_session,
         shutdown_server_callback=_shutdown_server,
     )
-
-    @hub_app.post("/api/window/focus")
-    async def focus_window() -> dict[str, bool]:
-        controller.show_window()
-        return {"focused": True}
+    hub_app.state.on_focus_window = controller.show_window
 
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()

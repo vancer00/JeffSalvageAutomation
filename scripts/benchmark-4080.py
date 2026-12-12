@@ -43,7 +43,10 @@ def snapshot_tree(root: Path) -> set[tuple[str, int, float]]:
 
 
 def main() -> int:
-    url = os.getenv("INFERENCE_WORKER_URL", "http://127.0.0.1:47822").rstrip("/")
+    port = os.getenv("WORKER_PORT", "47822")
+    default_url = f"http://127.0.0.1:{port}"
+    url = (sys.argv[1] if len(sys.argv) > 1 else os.getenv("BENCHMARK_WORKER_URL", default_url))
+    url = url.rstrip("/")
     token = os.getenv("INFERENCE_AUTH_TOKEN", "")
     if not token:
         print("ERROR: Set INFERENCE_AUTH_TOKEN in .env before running benchmark.", file=sys.stderr)
@@ -53,6 +56,7 @@ def main() -> int:
     before = snapshot_tree(worker_dir)
     png_bytes = build_synthetic_tr13b_png()
 
+    print(f"Benchmarking worker at {url}/v1/extract-page ...")
     t0 = time.perf_counter()
     with httpx.Client(timeout=120.0) as client:
         resp = client.post(
@@ -69,6 +73,12 @@ def main() -> int:
     if resp.status_code != 200 or after != before:
         print(resp.text)
         return 1
+    fields = resp.json().get("fields", {})
+    print(
+        f"Extracted synthetic TR-13B -> control_number={fields.get('control_number')!r}, "
+        f"public_vin={fields.get('public_vin')!r}, "
+        f"records_date={fields.get('records_inspection_date')!r}"
+    )
     print("Benchmark passed with zero disk writes!")
     return 0
 

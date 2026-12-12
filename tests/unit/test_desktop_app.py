@@ -93,3 +93,25 @@ def test_tray_icon_generated_in_ram() -> None:
     img = tray_mod.build_tray_icon_image(64)
     assert img.size == (64, 64)
     assert img.mode == "RGBA"
+
+
+def test_desktop_main_loads_as_toplevel_script_like_pyinstaller() -> None:
+    """Ensure desktop-app/app/main.py has no top-level relative import error under PyInstaller."""
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_frozen_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert callable(mod.main)
+        assert callable(mod.DesktopLifecycleController)
+    finally:
+        if added:
+            sys.path.remove(desktop_str)
