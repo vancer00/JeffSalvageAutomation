@@ -85,6 +85,7 @@ def github_request(
     payload: dict[str, Any] | None = None,
     raw_body: bytes | None = None,
     content_type: str = "application/json",
+    timeout: int = 60,
 ) -> Any:
     data: bytes | None = raw_body
     if payload is not None:
@@ -99,7 +100,7 @@ def github_request(
         req.add_header("Content-Type", content_type)
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8")
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
@@ -226,10 +227,21 @@ def cmd_release(args: argparse.Namespace, owner: str, repo: str, dry_run: bool) 
         return 0
 
     token = get_github_token()
-    release = github_request("POST", url, token, payload=payload)
+    try:
+        release = github_request("POST", url, token, payload=payload)
+    except RuntimeError as exc:
+        if "already_exists" not in str(exc):
+            raise
+        by_tag_url = f"{API_BASE}/repos/{owner}/{repo}/releases/tags/{urllib.parse.quote(args.tag)}"
+        release = github_request("GET", by_tag_url, token)
     release_id = release["id"]
 
+    existing_assets = {a["name"]: a["id"] for a in release.get("assets", [])}
     for asset in asset_paths:
+        if asset.name in existing_assets:
+            aid = existing_assets[asset.name]
+            del_url = f"{API_BASE}/repos/{owner}/{repo}/releases/assets/{aid}"
+            github_request("DELETE", del_url, token)
         mime, _ = mimetypes.guess_type(asset.name)
         ctype = mime or "application/octet-stream"
         query = urllib.parse.urlencode({"name": asset.name})
@@ -240,6 +252,7 @@ def cmd_release(args: argparse.Namespace, owner: str, repo: str, dry_run: bool) 
             token,
             raw_body=asset.read_bytes(),
             content_type=ctype,
+            timeout=300,
         )
         print(f"Uploaded asset: {uploaded['name']} ({uploaded['browser_download_url']})")
 
