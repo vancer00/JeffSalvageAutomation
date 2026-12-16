@@ -120,3 +120,13 @@ def test_address_parser_with_units_and_tr13b_city_zip() -> None:
 def test_phone_formatter() -> None:
     assert format_us_phone("517-555-0199") == "(517) 555-0199"
     assert format_us_phone("1 (313) 555.8822") == "(313) 555-8822"
+
+
+def test_normalize_us_state() -> None:
+    from shared.parsers import normalize_us_state
+
+    assert normalize_us_state("nj") == "NJ"
+    assert normalize_us_state("STATE OF NEW JERSEY MOTOR VEHICLE COMMISSION") == "NJ"
+    assert normalize_us_state("Michigan") == "MI"
+    assert normalize_us_state("FLHSMV State of Florida") == "FL"
+    assert normalize_us_state("Certificate of Title") == ""

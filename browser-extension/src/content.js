@@ -31,6 +31,29 @@
   let highlightEl = null;
   let bannerEl = null;
 
+  function persistMappingsLocal(mappings) {
+    if (typeof chrome !== "undefined" && chrome.storage?.local && mappings) {
+      try {
+        chrome.storage.local.set({ jeff_portal_mappings: mappings }).catch(() => {});
+      } catch {
+        // Ignore outside extension context
+      }
+    }
+  }
+
+  if (typeof chrome !== "undefined" && chrome.storage?.local) {
+    try {
+      chrome.storage.local.get(["jeff_portal_mappings"], (res) => {
+        if (res && res.jeff_portal_mappings && res.jeff_portal_mappings.pages) {
+          currentMappings = res.jeff_portal_mappings;
+          notifyDetectedPageIfChanged();
+        }
+      });
+    } catch {
+      // Ignore outside extension context
+    }
+  }
+
   function isForbiddenSubmitOrNavElement(el) {
     if (!el || !el.tagName) return false;
     const tag = el.tagName.toUpperCase();
@@ -94,8 +117,11 @@
 
   function isElementVisible(el) {
     if (!el) return false;
+    if (el.closest && el.closest('[hidden], [aria-hidden="true"]')) return false;
     const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 || rect.height > 0;
   }
@@ -307,25 +333,86 @@
     return { ok: true, filledCount };
   }
 
-  function detectActiveWizardPage() {
-    const pages = currentMappings.pages || {};
+  async function fillVisibleFields(stageMappings, stageValues) {
+    const pageEntries = Object.entries(stageMappings || {});
+    if (!pageEntries.length) {
+      return { ok: false, filledCount: 0, error: "No mapped fields for this stage yet." };
+    }
+
+    let filledCount = 0;
+    const filledPages = new Set();
+    const triggeredPages = new Set();
+
+    // 1. Trigger any currently visible conditional parent fields FIRST
+    for (const [pageId, pageMapping] of pageEntries) {
+      const values = (stageValues && stageValues[pageId]) || {};
+      const fields = Object.entries((pageMapping && pageMapping.fields) || {});
+      for (const [fieldName, recipe] of fields) {
+        if (!CONDITIONAL_PARENT_FIELDS.has(fieldName) || !(fieldName in values)) continue;
+        const el = locateElement(recipe);
+        if (el && !el.disabled && applyValueToElement(el, values[fieldName], recipe)) {
+          filledCount += 1;
+          filledPages.add(pageId);
+          triggeredPages.add(pageId);
+        }
+      }
+    }
+
+    // 2. Fill all currently visible child/standard fields across the stage (waiting briefly on triggered pages)
+    for (const [pageId, pageMapping] of pageEntries) {
+      const values = (stageValues && stageValues[pageId]) || {};
+      const fields = Object.entries((pageMapping && pageMapping.fields) || {});
+      const pageTriggered = triggeredPages.has(pageId);
+      for (const [fieldName, recipe] of fields) {
+        if (CONDITIONAL_PARENT_FIELDS.has(fieldName) || !(fieldName in values)) continue;
+        const val = values[fieldName];
+        if (val === "" || val === null || val === undefined) continue;
+        const el = pageTriggered ? await waitForElement(recipe, 900) : locateElement(recipe);
+        if (el && !el.disabled && applyValueToElement(el, val, recipe)) {
+          filledCount += 1;
+          filledPages.add(pageId);
+        }
+      }
+    }
+
+    const detectedPage =
+      Array.from(filledPages)[0] || detectActiveWizardPage(stageMappings) || "";
+    return {
+      ok: true,
+      filledCount,
+      filledPages: Array.from(filledPages),
+      detectedPage
+    };
+  }
+
+  function detectActiveWizardPage(pagesOverride) {
+    const pages = pagesOverride || currentMappings.pages || {};
     const visibleText = (document.body?.innerText || "").toLowerCase();
     const urlStr = window.location.href.toLowerCase();
 
+    let bestPage = "";
+    let bestScore = 0;
+
     for (const [pageId, spec] of Object.entries(pages)) {
+      if (!spec) continue;
+      const recipes = Object.values(spec.fields || {});
+      const visibleCount = recipes.filter((r) => locateElement(r) !== null).length;
       const anchor = (spec.anchorText || "").trim().toLowerCase();
       const urlFrag = (spec.urlFragment || "").trim().toLowerCase();
-      if (anchor && visibleText.includes(anchor)) return pageId;
-      if (urlFrag && urlStr.includes(urlFrag)) return pageId;
+      const anchorHit = Boolean(anchor && visibleText.includes(anchor));
+      const urlHit = Boolean(urlFrag && urlStr.includes(urlFrag));
 
-      // Secondary check: if >= 2 mapped fields for this page are currently visible
-      const recipes = Object.values(spec.fields || {});
-      if (recipes.length > 0) {
-        const visibleCount = recipes.filter((r) => locateElement(r) !== null).length;
-        if (visibleCount >= Math.min(2, recipes.length)) return pageId;
+      // Visible mapped inputs on screen are the strongest signal (prevents shared headers masking A2-A4)
+      let score = visibleCount * 100;
+      if (anchorHit) score += 10;
+      if (urlHit) score += 15;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestPage = pageId;
       }
     }
-    return "";
+    return bestPage;
   }
 
   function notifyDetectedPageIfChanged() {
@@ -480,6 +567,7 @@
       }
       if (msg.type === "SYNC_MAPPINGS") {
         currentMappings = msg.mappings || { origin: "", pages: {} };
+        persistMappingsLocal(currentMappings);
         const pageId = notifyDetectedPageIfChanged();
         sendResponse({ ok: true, pageId });
         return false;
@@ -502,6 +590,19 @@
       }
       if (msg.type === "FILL_WIZARD_PAGE") {
         fillWizardPage(msg.mapping, msg.values || {})
+          .then((res) => sendResponse(res))
+          .catch((err) => sendResponse({ ok: false, error: String(err) }));
+        return true; // Async response
+      }
+      if (msg.type === "FILL_VISIBLE_FIELDS") {
+        if (msg.stageMappings) {
+          currentMappings = {
+            ...currentMappings,
+            pages: { ...(currentMappings.pages || {}), ...msg.stageMappings }
+          };
+          persistMappingsLocal(currentMappings);
+        }
+        fillVisibleFields(msg.stageMappings || {}, msg.stageValues || {})
           .then((res) => sendResponse(res))
           .catch((err) => sendResponse({ ok: false, error: String(err) }));
         return true; // Async response

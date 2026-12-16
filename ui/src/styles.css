@@ -362,6 +362,19 @@ textarea:focus {
   gap: 8px;
 }
 
+/* Stack multi-column grids to full width in the narrow Side Panel so VINs/DLNs/names never clip (#40) */
+.workspace-sidepanel .row-2,
+.workspace-sidepanel .row-3 {
+  grid-template-columns: 1fr;
+}
+
+.workspace-sidepanel input,
+.workspace-sidepanel select,
+.workspace-sidepanel textarea {
+  width: 100%;
+  min-width: 0;
+}
+
 .pane {
   display: flex;
   flex-direction: column;

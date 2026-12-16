@@ -157,22 +157,34 @@ Return ONLY valid JSON:
 }"""
 
 VEHICLE_TITLE_PROMPT = """Extract key salvage vehicle title details from this title document.
-For "bboxes", return normalized [x1, y1, x2, y2] coordinates (0.0 to 1.0) covering BOTH the printed label AND the actual VALUE where you found the issuing state header/name ("title_state"), the VIN ("vin"), and the title number ("title_number") — do not box only the label.
+CRITICAL RULES FOR "title_state":
+- Read "title_state" ONLY from the issuing government authority header/seal at the TOP of the title (e.g., "STATE OF NEW JERSEY", "NEW JERSEY MOTOR VEHICLE COMMISSION" -> "NJ"; "STATE OF MICHIGAN" -> "MI"; "STATE OF FLORIDA" -> "FL").
+- NEVER use the Owner address, Buyer/Dealer reassignment address, Insurance/Auction company address, Lienholder address, or any "Previous Title State" / "Prior State" field.
+- Copy the exact top issuing authority header text verbatim into "issuing_authority_header".
+- Also check if a Police Complaint Number is handwritten (often in Sharpie/marker) anywhere in the margins or blank areas of the title; if so put it in "police_complaint_number" (otherwise "").
+- For "bboxes", return normalized [x1, y1, x2, y2] coordinates (0.0 to 1.0) covering BOTH the printed label AND the actual VALUE where you found the issuing state header/name ("title_state"), the VIN ("vin"), the title number ("title_number"), and "police_complaint_number" (if present).
 Return ONLY valid JSON:
 {
+  "issuing_authority_header": "",
   "vin": "",
   "title_number": "",
-  "title_state": "2-letter US state code e.g. MI, OH, IN",
+  "title_state": "2-letter US state code e.g. NJ, MI, OH, FL",
   "owner_name": "",
   "year": "",
   "make": "",
   "model": "",
+  "police_complaint_number": "",
   "bboxes": {
     "title_state": [0.0, 0.0, 0.0, 0.0],
     "vin": [0.0, 0.0, 0.0, 0.0],
     "title_number": [0.0, 0.0, 0.0, 0.0]
   }
 }"""
+
+PASS2_TITLE_STATE_PROMPT = """This is a zoomed crop of the TOP header banner of a Vehicle Certificate of Title / Salvage Title.
+Identify the exact US state that ISSUED this title from the official government header/seal (for example: "State of New Jersey" -> "NJ", "Michigan" -> "MI", "Florida" -> "FL").
+Ignore any personal or dealer addresses if visible.
+Return ONLY valid JSON: {"issuing_authority_header": "", "title_state": ""}"""
 
 PASS2_VIN_PROMPT = """This is a high-resolution zoomed crop of a single Vehicle Identification Number (VIN) field.
 Read the exact 17-character VIN carefully (remember VINs NEVER contain letters I, O, or Q; watch 5/S, 8/B, 2/Z, 0/D, 4/A, 6/G).

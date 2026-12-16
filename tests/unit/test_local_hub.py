@@ -68,13 +68,15 @@ def test_ephemeral_store_wipe_end_shift_and_24h_auto_purge(tmp_path: Path) -> No
     store_mod, _, _ = _load_hub_modules()
     store = store_mod.EphemeralSessionStore(data_dir=tmp_path)
 
-    # Save persistent OfficerProfile in config/
+    # Save persistent OfficerProfile in config/ (including legacy key tolerance)
     store.save_officer_profile(
-        OfficerProfile(
-            agency="Lansing PD",
-            rank="Officer",
-            police_complaint_number="CMP-01",
-            badge_number="412",
+        OfficerProfile.model_validate(
+            {
+                "agency": "Lansing PD",
+                "rank": "Officer",
+                "police_complaint_number": "LEGACY-IGNORED",
+                "badge_number": "412",
+            }
         )
     )
 

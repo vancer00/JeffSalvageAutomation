@@ -67,6 +67,82 @@ US_STATE_CODES: frozenset[str] = frozenset(
     }
 )
 
+US_STATE_NAME_TO_CODE: dict[str, str] = {
+    "ALABAMA": "AL",
+    "ALASKA": "AK",
+    "ARIZONA": "AZ",
+    "ARKANSAS": "AR",
+    "CALIFORNIA": "CA",
+    "COLORADO": "CO",
+    "CONNECTICUT": "CT",
+    "DELAWARE": "DE",
+    "DISTRICT OF COLUMBIA": "DC",
+    "FLORIDA": "FL",
+    "FLHSMV": "FL",
+    "GEORGIA": "GA",
+    "HAWAII": "HI",
+    "IDAHO": "ID",
+    "ILLINOIS": "IL",
+    "INDIANA": "IN",
+    "IOWA": "IA",
+    "KANSAS": "KS",
+    "KENTUCKY": "KY",
+    "LOUISIANA": "LA",
+    "MAINE": "ME",
+    "MARYLAND": "MD",
+    "MASSACHUSETTS": "MA",
+    "MICHIGAN": "MI",
+    "MINNESOTA": "MN",
+    "MISSISSIPPI": "MS",
+    "MISSOURI": "MO",
+    "MONTANA": "MT",
+    "NEBRASKA": "NE",
+    "NEVADA": "NV",
+    "NEW HAMPSHIRE": "NH",
+    "NEW JERSEY": "NJ",
+    "NJ MVC": "NJ",
+    "NEW MEXICO": "NM",
+    "NEW YORK": "NY",
+    "NORTH CAROLINA": "NC",
+    "NORTH DAKOTA": "ND",
+    "OHIO": "OH",
+    "OKLAHOMA": "OK",
+    "OREGON": "OR",
+    "PENNSYLVANIA": "PA",
+    "PENNDOT": "PA",
+    "RHODE ISLAND": "RI",
+    "SOUTH CAROLINA": "SC",
+    "SOUTH DAKOTA": "SD",
+    "TENNESSEE": "TN",
+    "TEXAS": "TX",
+    "UTAH": "UT",
+    "VERMONT": "VT",
+    "VIRGINIA": "VA",
+    "WASHINGTON": "WA",
+    "WEST VIRGINIA": "WV",
+    "WISCONSIN": "WI",
+    "WYOMING": "WY",
+    "ONTARIO": "ON",
+    "QUEBEC": "QC",
+}
+
+_STATE_NAMES_BY_LENGTH: tuple[tuple[str, str], ...] = tuple(
+    sorted(US_STATE_NAME_TO_CODE.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+
+
+def normalize_us_state(raw: str) -> str:
+    """Normalize a 2-letter code, full US state name, or DMV/MVC header into a 2-letter code."""
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip().upper())
+    if not cleaned:
+        return ""
+    if cleaned in US_STATE_CODES:
+        return cleaned
+    for name, code in _STATE_NAMES_BY_LENGTH:
+        if re.search(rf"\b{re.escape(name)}\b", cleaned):
+            return code
+    return ""
+
 # Michigan DLN/PID: 1 letter followed by 12 digits, optionally grouped with spaces/hyphens
 _MI_DLN_RE = re.compile(
     r"(?i)(?:\b(?:MI|MICHIGAN)\s+)?(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)?[:#\s-]*"

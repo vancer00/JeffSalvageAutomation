@@ -93,23 +93,12 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
           </div>
           <div className="row-2">
             <label>
-              <div className="muted">Default Police Complaint # (Stage A P2)</div>
-              <input
-                value={draftProfile.police_complaint_number}
-                onChange={(e) =>
-                  setDraftProfile({ ...draftProfile, police_complaint_number: e.target.value })
-                }
-              />
-            </label>
-            <label>
               <div className="muted">Officer Badge # (Stage B P7)</div>
               <input
                 value={draftProfile.badge_number}
                 onChange={(e) => setDraftProfile({ ...draftProfile, badge_number: e.target.value })}
               />
             </label>
-          </div>
-          <div className="row-2">
             <label>
               <div className="muted">SVI Number (Optional)</div>
               <input
@@ -117,16 +106,16 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
                 onChange={(e) => setDraftProfile({ ...draftProfile, svi_number: e.target.value })}
               />
             </label>
-            <label>
-              <div className="muted">Officer Telephone # (Optional)</div>
-              <input
-                value={draftProfile.telephone_number}
-                onChange={(e) =>
-                  setDraftProfile({ ...draftProfile, telephone_number: e.target.value })
-                }
-              />
-            </label>
           </div>
+          <label>
+            <div className="muted">Officer Telephone # (Optional)</div>
+            <input
+              value={draftProfile.telephone_number}
+              onChange={(e) =>
+                setDraftProfile({ ...draftProfile, telephone_number: e.target.value })
+              }
+            />
+          </label>
         </div>
 
         <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 8 }}>

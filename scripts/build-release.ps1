@@ -29,13 +29,14 @@ Write-Host "[2/4] Packaging standalone JeffAutomation.exe..."
 Set-Location $RepoRoot
 & $VenvPython -m PyInstaller --noconfirm --clean JeffAutomation.spec
 
-# 3. Assemble JeffAutomation-OptiPlex staging bundle
+# 3. Assemble JeffAutomation-OptiPlex staging bundle (--onedir for instant startup)
 Write-Host "[3/4] Assembling portable OptiPlex zip..."
 $StageDir = Join-Path $RepoRoot "dist\JeffAutomation-OptiPlex"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force $StageDir | Out-Null
 
-Copy-Item (Join-Path $RepoRoot "dist\JeffAutomation.exe") (Join-Path $StageDir "JeffAutomation.exe")
+$OnedirOut = Join-Path $RepoRoot "dist\JeffAutomation"
+Copy-Item -Recurse (Join-Path $OnedirOut "*") $StageDir
 Copy-Item (Join-Path $RepoRoot "QUICKSTART-JEFF.md") (Join-Path $StageDir "QUICKSTART-JEFF.md")
 
 $ExtOut = Join-Path $StageDir "browser-extension"

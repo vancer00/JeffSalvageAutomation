@@ -125,6 +125,16 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           crop={caseData.crops.control_number}
           flags={flagsFor("control_number")}
           onFocusCrop={onFocusCrop}
+          badge={
+            <button
+              type="button"
+              className={`copy-btn ${copiedKey === "ctrl" ? "copied" : ""}`}
+              disabled={!b.control_number.trim()}
+              onClick={() => void handleCopy("ctrl", b.control_number)}
+            >
+              {copiedKey === "ctrl" ? "✓ Copied" : "Copy"}
+            </button>
+          }
         >
           <input
             className="mono"
@@ -364,7 +374,15 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             badge={
               <span className="muted">
                 Paper &quot;Missing&quot; box:{" "}
-                <strong>{b.public_vin_plate_missing_checked ? "CHECKED" : "Unchecked"}</strong>
+                <strong>{b.public_vin_plate_missing_checked ? "CHECKED" : "Unchecked"}</strong>{" "}
+                <button
+                  type="button"
+                  className={`copy-btn ${copiedKey === "pub_vin" ? "copied" : ""}`}
+                  disabled={!b.public_vin.trim()}
+                  onClick={() => void handleCopy("pub_vin", b.public_vin)}
+                >
+                  {copiedKey === "pub_vin" ? "✓ Copied" : "Copy"}
+                </button>
               </span>
             }
           >

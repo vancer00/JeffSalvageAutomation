@@ -59,7 +59,6 @@ class OfficerProfile(BaseModel):
 
     agency: str = ""
     rank: str = ""
-    police_complaint_number: str = ""
     badge_number: str = ""
     svi_number: str = ""
     telephone_number: str = ""
@@ -161,8 +160,8 @@ class StageAData(BaseModel):
     ownership_confidence: float = 0.0
     form_revision: str = "08/26"
 
-    # Portal Page 2 (Agency & Rank come from OfficerProfile; Complaint # can override per case)
-    police_complaint_number_override: str | None = None
+    # Portal Page 2 (Agency & Rank come from OfficerProfile; Complaint # is per-case only)
+    police_complaint_number: str = ""
 
     # Portal Page 3
     owner_address: AddressData = Field(
@@ -235,11 +234,6 @@ class StageAData(BaseModel):
 
     def to_portal_pages(self, profile: OfficerProfile) -> dict[str, dict[str, Any]]:
         """Project Stage A data onto the 4 State of Michigan portal wizard pages."""
-        complaint_num = (
-            self.police_complaint_number_override
-            if self.police_complaint_number_override is not None
-            else profile.police_complaint_number
-        )
         is_ind = self.ownership_type == "Individual"
         return {
             "A1": {
@@ -253,7 +247,7 @@ class StageAData(BaseModel):
             "A2": {
                 "officer_agency": profile.agency,
                 "officer_rank": profile.rank,
-                "police_complaint_number": complaint_num,
+                "police_complaint_number": self.police_complaint_number,
             },
             "A3": {
                 "street": self.owner_address.street,

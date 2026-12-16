@@ -99,6 +99,14 @@ declare global {
       tabs?: {
         query: (q: { active: boolean; currentWindow: boolean }) => Promise<Array<{ id?: number; url?: string }>>;
         sendMessage: (tabId: number, message: unknown) => Promise<unknown>;
+        onUpdated?: {
+          addListener: (cb: (tabId: number, changeInfo: { status?: string; url?: string }) => void) => void;
+          removeListener: (cb: (tabId: number, changeInfo: { status?: string; url?: string }) => void) => void;
+        };
+        onActivated?: {
+          addListener: (cb: (activeInfo: { tabId: number }) => void) => void;
+          removeListener: (cb: (activeInfo: { tabId: number }) => void) => void;
+        };
       };
       scripting?: {
         executeScript: (opts: {
@@ -229,50 +237,77 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
         setStatusMsg("Select a vehicle case first.");
         return;
       }
-      const pageId = targetPageId || detectedPage || (activeCase.stage === "stage_a" ? "A1" : "B1");
-      const pageMap = portalMappings.pages[pageId];
-      if (!pageMap || Object.keys(pageMap.fields).length === 0) {
+      const stagePageIds =
+        activeCase.stage === "stage_a"
+          ? ["A1", "A2", "A3", "A4"]
+          : ["B1", "B2", "B3", "B4", "B5", "B6", "B7"];
+
+      const stageMappings: PortalMappings["pages"] = {};
+      for (const pid of stagePageIds) {
+        const pm = portalMappings.pages[pid];
+        if (pm && Object.keys(pm.fields).length > 0) {
+          stageMappings[pid] = pm;
+        }
+      }
+
+      if (Object.keys(stageMappings).length === 0) {
         setStatusIsError(true);
-        setStatusMsg(`No fields mapped for ${pageId} yet — open Map Fields.`);
+        setStatusMsg(`No fields mapped for ${activeCase.stage === "stage_a" ? "Stage A" : "Stage B"} yet — open Map Fields.`);
         return;
       }
 
       const payload = await fetchPortalPayload(activeCase.case_id);
-      const pageValues = payload.pages[pageId] ?? {};
       const unresolvedFlags = payload.flags.filter(
         (f) => !f.resolved && (f.severity === "error" || f.severity === "warning")
       );
-      const mappedFieldNames = new Set(Object.keys(pageMap.fields));
-      const pageHasFlags = unresolvedFlags.some((f) => mappedFieldNames.has(f.field));
 
-      if (isAuto && pageHasFlags) {
-        setStatusIsError(true);
-        setStatusMsg(`Auto-fill paused on ${pageId}: review amber/red flags first.`);
-        return;
+      if (isAuto) {
+        const checkPageId = targetPageId || detectedPage;
+        const checkMap = checkPageId ? stageMappings[checkPageId] : undefined;
+        if (checkMap) {
+          const mappedFieldNames = new Set(Object.keys(checkMap.fields));
+          if (unresolvedFlags.some((f) => mappedFieldNames.has(f.field))) {
+            setStatusIsError(true);
+            setStatusMsg(`Auto-fill paused on ${checkPageId}: review amber/red flags first.`);
+            return;
+          }
+        }
       }
 
       const res = await ensureAndSendToActiveTab(
         {
-          type: "FILL_WIZARD_PAGE",
-          pageId,
-          mapping: pageMap,
-          values: pageValues
+          type: "FILL_VISIBLE_FIELDS",
+          stage: activeCase.stage,
+          stageMappings,
+          stageValues: payload.pages
         },
         !isAuto
       );
       if (res.ok && res.data?.ok) {
         setTabConnected(true);
-        setStatusIsError(false);
-        setStatusMsg(
-          `Filled ${res.data.filledCount ?? 0} field(s) on ${pageId}. Review & click Next yourself.`
-        );
+        const filledCount = Number(res.data.filledCount ?? 0);
+        const matchedPage = String(res.data.detectedPage || "");
+        if (matchedPage) {
+          setDetectedPage(matchedPage);
+          onDetectedPageChange(matchedPage);
+        }
+        if (filledCount === 0) {
+          setStatusIsError(true);
+          setStatusMsg(
+            "No mapped fields visible on this screen — check Map Fields for this portal page."
+          );
+        } else {
+          setStatusIsError(false);
+          const pageLabel = matchedPage ? ` on ${matchedPage}` : "";
+          setStatusMsg(`Filled ${filledCount} field(s)${pageLabel}. Review & click Next yourself.`);
+        }
       } else {
         setTabConnected(false);
         setStatusIsError(true);
         setStatusMsg(String(res.data?.error || res.error || "Open the State portal tab to fill."));
       }
     },
-    [activeCase, detectedPage, portalMappings]
+    [activeCase, detectedPage, onDetectedPageChange, portalMappings]
   );
 
   const connectPortalTab = async () => {
@@ -370,18 +405,33 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
 
     window.chrome?.runtime?.onMessage?.addListener(onMessage);
 
-    void ensureAndSendToActiveTab({ type: "SYNC_MAPPINGS", mappings: portalMappings }, false).then(
-      (res) => {
-        setTabConnected(res.ok);
-        if (res.ok && res.data?.pageId) {
-          setDetectedPage(String(res.data.pageId));
-          onDetectedPageChange(String(res.data.pageId));
+    const syncTab = () => {
+      void ensureAndSendToActiveTab({ type: "SYNC_MAPPINGS", mappings: portalMappings }, false).then(
+        (res) => {
+          setTabConnected(res.ok);
+          if (res.ok && res.data?.pageId) {
+            const pid = String(res.data.pageId);
+            setDetectedPage(pid);
+            onDetectedPageChange(pid);
+          }
         }
-      }
-    );
+      );
+    };
+
+    syncTab();
+
+    const onTabUpdated = (_tabId: number, info: { status?: string; url?: string }) => {
+      if (info.status === "complete" || info.url) syncTab();
+    };
+    const onTabActivated = () => syncTab();
+
+    window.chrome?.tabs?.onUpdated?.addListener(onTabUpdated);
+    window.chrome?.tabs?.onActivated?.addListener(onTabActivated);
 
     return () => {
       window.chrome?.runtime?.onMessage?.removeListener(onMessage);
+      window.chrome?.tabs?.onUpdated?.removeListener(onTabUpdated);
+      window.chrome?.tabs?.onActivated?.removeListener(onTabActivated);
     };
   }, [isExtensionEnv, portalMappings, autoFillOnLoad, activeCase, mapPageId, handleFillPage, onDetectedPageChange, onMappingsUpdated]);
 
@@ -506,7 +556,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           disabled={!activeCase}
           onClick={() => void handleFillPage()}
         >
-          Fill Page ({detectedPage || (activeCase?.stage === "stage_b" ? "B1" : "A1")})
+          {detectedPage ? `Fill Page (${detectedPage})` : "Fill Visible Fields"}
         </button>
         <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
           <input

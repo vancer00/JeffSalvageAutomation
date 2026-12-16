@@ -13,7 +13,6 @@ export type GpuStatus = "ready" | "waking" | "busy" | "offline" | "manual";
 export interface OfficerProfile {
   agency: string;
   rank: string;
-  police_complaint_number: string;
   badge_number: string;
   svi_number: string;
   telephone_number: string;
@@ -96,7 +95,7 @@ export interface StageAData {
   ownership_type: OwnershipType;
   ownership_confidence: number;
   form_revision: string;
-  police_complaint_number_override: string | null;
+  police_complaint_number: string;
   owner_address: AddressData;
   vin: string;
   mechanic_page3_vin: string;

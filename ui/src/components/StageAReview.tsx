@@ -52,9 +52,6 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 }) => {
   const a: StageAData = caseData.stage_a!;
   const [tab, setTab] = useState<StageATab>("A1");
-  const [overrideComplaint, setOverrideComplaint] = useState(
-    a.police_complaint_number_override !== null
-  );
   const [copiedKey, setCopiedKey] = useState<string>("");
 
   const handleCopyComment = async (key: string, text: string) => {
@@ -93,6 +90,17 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
   }, [activePortalPage]);
 
   const flagsFor = (field: string) => caseData.flags.filter((f) => f.field === field);
+
+  const renderCopyBtn = (key: string, text: string) => (
+    <button
+      type="button"
+      className={`copy-btn ${copiedKey === key ? "copied" : ""}`}
+      disabled={!text.trim()}
+      onClick={() => void handleCopyComment(key, text)}
+    >
+      {copiedKey === key ? "✓ Copied" : "Copy"}
+    </button>
+  );
 
   const missingReceiptsCount = reconciliation?.missing_count ?? 0;
 
@@ -257,37 +265,16 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           </div>
 
           <FieldWithCrop
-            label="Police Complaint Number"
-            badge={
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
-                <input
-                  type="checkbox"
-                  style={{ width: "auto" }}
-                  checked={overrideComplaint}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setOverrideComplaint(checked);
-                    onPatchStageA({
-                      police_complaint_number_override: checked
-                        ? profile.police_complaint_number
-                        : null
-                    });
-                  }}
-                />
-                Override for this vehicle
-              </label>
-            }
+            label="Police Complaint Number (Handwritten on Title if Present)"
+            crop={caseData.crops.police_complaint_number}
+            onFocusCrop={onFocusCrop}
+            badge={renderCopyBtn("complaint_num", a.police_complaint_number)}
           >
             <input
-              disabled={!overrideComplaint}
-              value={
-                overrideComplaint
-                  ? (a.police_complaint_number_override ?? "")
-                  : profile.police_complaint_number
-              }
-              onChange={(e) =>
-                onPatchStageA({ police_complaint_number_override: e.target.value })
-              }
+              className="mono"
+              placeholder="Enter per-case complaint # (if handwritten on title)..."
+              value={a.police_complaint_number}
+              onChange={(e) => onPatchStageA({ police_complaint_number: e.target.value })}
             />
           </FieldWithCrop>
         </div>
@@ -398,12 +385,14 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             onApplySuggestion={(sug) => onPatchStageA({ vin: sug })}
             onFocusCrop={onFocusCrop}
             badge={
-              a.mechanic_page3_vin ? (
-                <span className="muted">
-                  P3 Mechanic VIN:{" "}
-                  <strong className="mono">{a.mechanic_page3_vin}</strong>
-                </span>
-              ) : undefined
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {a.mechanic_page3_vin && (
+                  <span className="muted">
+                    P3 VIN: <strong className="mono">{a.mechanic_page3_vin}</strong>
+                  </span>
+                )}
+                {renderCopyBtn("vin", a.vin)}
+              </div>
             }
           >
             <input
@@ -418,6 +407,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="Vehicle Title Number"
               crop={caseData.crops.title_number}
               onFocusCrop={onFocusCrop}
+              badge={renderCopyBtn("title_num", a.title_number)}
             >
               <input
                 className="mono"
@@ -483,6 +473,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             label="Applicant Driver's License / State ID (Always collected — even for Businesses)"
             crop={caseData.crops.owner_name_and_dln}
             onFocusCrop={onFocusCrop}
+            badge={renderCopyBtn("dln", a.applicant_dln)}
           >
             <div className="row-3">
               <select

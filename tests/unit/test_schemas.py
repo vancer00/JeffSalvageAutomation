@@ -22,7 +22,6 @@ def test_stage_a_defaults_dual_mechanics_and_portal_projection() -> None:
     profile = OfficerProfile(
         agency="Lansing PD",
         rank="Officer",
-        police_complaint_number="CMP-2026-001",
         badge_number="412",
     )
     stage_a = StageAData(
@@ -55,19 +54,20 @@ def test_stage_a_defaults_dual_mechanics_and_portal_projection() -> None:
     pages = stage_a.to_portal_pages(profile)
     assert pages["A1"]["ownership_type"] == "Business"
     assert pages["A1"]["owner_phone"] == "(517) 555-1234"
-    assert pages["A2"]["police_complaint_number"] == "CMP-2026-001"
+    # Police complaint number is per-case only (#39) -> blank when not extracted
+    assert pages["A2"]["police_complaint_number"] == ""
     assert pages["A3"]["state"] == "MI"
     assert pages["A4"]["mechanic_number"] == "M-1001"
     assert pages["A4"]["has_dln"] is True
     assert pages["A4"]["mi_dln"] == "S123456789012"
 
-    # Per-case complaint number override works
-    stage_a.police_complaint_number_override = "CMP-OVERRIDE-99"
-    assert stage_a.to_portal_pages(profile)["A2"]["police_complaint_number"] == "CMP-OVERRIDE-99"
+    # Per-case complaint number projects directly to A2 (#39)
+    stage_a.police_complaint_number = "CMP-SHARPIE-99"
+    assert stage_a.to_portal_pages(profile)["A2"]["police_complaint_number"] == "CMP-SHARPIE-99"
 
 
 def test_stage_a_individual_owner_splits_first_middle_last() -> None:
-    profile = OfficerProfile(agency="Lansing PD", rank="Officer", police_complaint_number="CMP-1")
+    profile = OfficerProfile(agency="Lansing PD", rank="Officer")
     ind = StageAData(owner_name="John Allen Smith Jr.", ownership_type="Individual")
     assert ind.owner_first_name == "John"
     assert ind.owner_middle_name == "Allen"

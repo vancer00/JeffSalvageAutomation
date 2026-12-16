@@ -192,3 +192,43 @@ def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
     assert fields["records_inspection_date"] == "2026-12-10"
     assert fields["inspection_address"]["state"] == "MI"
     assert fields["requires_parts_labeling"] is True
+
+
+def test_vehicle_title_prefers_issuing_header_nj_over_conflicting_fl() -> None:
+    """Verify NJ title with FL address resolves to NJ & captures Sharpie complaint (#38, #39)."""
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    mock = MockVisionClient(
+        [
+            # Pass 1: header says NEW JERSEY, but title_state mistakenly returned FL from address
+            {
+                "issuing_authority_header": "STATE OF NEW JERSEY MOTOR VEHICLE COMMISSION",
+                "vin": "1HGCM82633A004352",
+                "title_number": "NJ123456789",
+                "title_state": "FL",
+                "owner_name": "Jane Doe",
+                "police_complaint_number": "26-00419",
+                "bboxes": {"title_state": [0.1, 0.03, 0.9, 0.14]},
+            },
+            # Pass 2 top-banner zoom re-read confirms New Jersey -> NJ
+            {
+                "issuing_authority_header": "STATE OF NEW JERSEY",
+                "title_state": "NJ",
+            },
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("nj_title.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "Vehicle_Title"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "title_state" in body["pass2_rereads"]
+    assert body["fields"]["title_state"] == "NJ"
+    assert body["fields"]["title_state_inferred"] is False
+    assert body["fields"]["police_complaint_number"] == "26-00419"

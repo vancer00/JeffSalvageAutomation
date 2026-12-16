@@ -45,7 +45,6 @@ const APP_TITLE = "JeffAutomation";
 const EMPTY_PROFILE: OfficerProfile = {
   agency: "",
   rank: "",
-  police_complaint_number: "",
   badge_number: "",
   svi_number: "",
   telephone_number: ""
@@ -415,15 +414,17 @@ export const App: React.FC = () => {
           </span>{" "}
           <strong>{activeCase.display_label}</strong>
         </div>
-        {mode === "desktop" && (
-          <button
-            type="button"
-            className="danger"
-            onClick={() => void wipeCase(activeCase.case_id)}
-          >
-            Wipe Case
-          </button>
-        )}
+        <button
+          type="button"
+          className="danger"
+          onClick={() => {
+            if (window.confirm("Wipe this case and delete its local files?")) {
+              void wipeCase(activeCase.case_id);
+            }
+          }}
+        >
+          Wipe Case
+        </button>
       </div>
 
       {activeCase.stage === "stage_a" && activeCase.stage_a && (

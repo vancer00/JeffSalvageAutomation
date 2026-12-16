@@ -19,6 +19,7 @@ from shared.parsers import (
     US_STATE_CODES,
     classify_ownership,
     format_us_phone,
+    normalize_us_state,
     parse_address,
     parse_dln_box,
     split_owner_and_dln,
@@ -120,7 +121,7 @@ class PageExtractor:
             fields = self._postprocess_receipt(raw)
         elif kind == "Vehicle_Title":
             raw = await self._vision.generate_json(prompts.VEHICLE_TITLE_PROMPT, [full_png])
-            fields = self._postprocess_title(raw)
+            fields = await self._postprocess_title(image, raw, pass2_fields)
         else:
             fields = {}
 
@@ -484,17 +485,48 @@ class PageExtractor:
             "parts": parts,
         }
 
-    def _postprocess_title(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def _postprocess_title(
+        self,
+        image: Image.Image,
+        raw: dict[str, Any],
+        pass2_fields: list[str],
+    ) -> dict[str, Any]:
         vin = validate_vin(str(raw.get("vin", "") or "")).normalized
-        state = str(raw.get("title_state", "") or "").strip().upper()
+        header_raw = str(raw.get("issuing_authority_header", "") or "").strip()
+        header_state = normalize_us_state(header_raw)
+        raw_state = normalize_us_state(str(raw.get("title_state", "") or ""))
+        bboxes = dict(raw.get("bboxes")) if isinstance(raw.get("bboxes"), dict) else {}
+
+        # Prefer the explicit top government header over any lower-page address state (#38)
+        resolved_state = header_state or raw_state
+
+        # If header & title_state disagree, or header wasn't captured, run Pass-2 on top banner
+        if (header_state and raw_state and header_state != raw_state) or not header_state:
+            banner_crop = crop_normalized_region(image, (0.0, 0.0, 1.0, 0.28))
+            p2 = await self._vision.generate_json(
+                prompts.PASS2_TITLE_STATE_PROMPT, [image_to_png_bytes(banner_crop)]
+            )
+            p2_header = str(p2.get("issuing_authority_header", "") or "").strip()
+            p2_state = normalize_us_state(p2_header) or normalize_us_state(
+                str(p2.get("title_state", "") or "")
+            )
+            if p2_state:
+                resolved_state = p2_state
+                if p2_header:
+                    header_raw = p2_header
+                pass2_fields.append("title_state")
+                bboxes["title_state"] = [0.05, 0.02, 0.95, 0.24]
+
         return {
+            "issuing_authority_header": header_raw,
             "vin": vin,
             "title_number": str(raw.get("title_number", "") or "").strip(),
-            "title_state": state or "MI",
-            "title_state_inferred": not bool(state),
+            "title_state": resolved_state or "MI",
+            "title_state_inferred": not bool(resolved_state),
             "owner_name": str(raw.get("owner_name", "") or "").strip(),
             "year": str(raw.get("year", "") or "").strip(),
             "make": str(raw.get("make", "") or "").strip(),
             "model": str(raw.get("model", "") or "").strip(),
-            "bboxes": raw.get("bboxes") if isinstance(raw.get("bboxes"), dict) else {},
+            "police_complaint_number": str(raw.get("police_complaint_number", "") or "").strip(),
+            "bboxes": bboxes,
         }

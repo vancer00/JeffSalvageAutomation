@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
-import pymupdf
 from PIL import Image
 
 from shared.crops import extract_dynamic_crops, extract_template_crops, image_to_png_bytes
@@ -59,6 +58,8 @@ def render_pdf_pages_with_text(
     ):
         img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
         return [(img, [])]
+
+    import pymupdf
 
     pages_out: list[tuple[Image.Image, list[dict[str, Any]]]] = []
     zoom = dpi / 72.0
@@ -456,11 +457,13 @@ class IngestionPipeline:
                 stage_a.vin = fields["vin"]
             if fields.get("title_number") and not stage_a.title_number:
                 stage_a.title_number = fields["title_number"]
-            if fields.get("title_state"):
+            if fields.get("title_state") and (page_index == 0 or stage_a.title_state_inferred):
                 stage_a.title_state = fields["title_state"]
-                stage_a.title_state_inferred = False
+                stage_a.title_state_inferred = bool(fields.get("title_state_inferred", False))
             if fields.get("owner_name") and not stage_a.owner_name:
                 stage_a.owner_name = fields["owner_name"]
+            if fields.get("police_complaint_number") and not stage_a.police_complaint_number:
+                stage_a.police_complaint_number = str(fields["police_complaint_number"]).strip()
 
         elif kind == "Receipt":
             for item in fields.get("parts") or []:
