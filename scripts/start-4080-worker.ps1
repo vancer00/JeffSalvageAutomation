@@ -22,7 +22,10 @@ if (Test-Path $EnvFile) {
     }
 }
 
-if (-not $env:OLLAMA_KEEP_ALIVE) { $env:OLLAMA_KEEP_ALIVE = "3m" }
+if (-not $env:OLLAMA_KEEP_ALIVE) { $env:OLLAMA_KEEP_ALIVE = "10m" }
+if (-not $env:OLLAMA_NUM_PARALLEL) { $env:OLLAMA_NUM_PARALLEL = "2" }
+if (-not $env:OLLAMA_FLASH_ATTENTION) { $env:OLLAMA_FLASH_ATTENTION = "1" }
+if (-not $env:OLLAMA_KV_CACHE_TYPE) { $env:OLLAMA_KV_CACHE_TYPE = "q8_0" }
 if (-not $env:WORKER_HOST) { $env:WORKER_HOST = "0.0.0.0" }
 if (-not $env:WORKER_PORT) { $env:WORKER_PORT = "47822" }
 

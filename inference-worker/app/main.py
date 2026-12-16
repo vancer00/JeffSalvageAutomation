@@ -9,6 +9,8 @@ Hard privacy invariants:
 from __future__ import annotations
 
 import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
@@ -29,11 +31,20 @@ def create_worker_app(
     ollama = vision_client or OllamaVisionClient(cfg)
     extractor = PageExtractor(ollama)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if hasattr(ollama, "aclose"):
+                await ollama.aclose()
+
     app = FastAPI(
         title="JeffAutomation LAN Inference Worker",
-        version="0.2.0",
+        version="0.3.0",
         docs_url=None,
         redoc_url=None,
+        lifespan=lifespan,
     )
 
     def require_bearer_auth(authorization: str | None = Header(default=None)) -> None:

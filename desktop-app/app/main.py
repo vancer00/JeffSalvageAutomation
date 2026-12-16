@@ -17,9 +17,9 @@ import uvicorn
 import webview
 
 try:
-    from .tray import DesktopLifecycleController, build_tray_icon_image
+    from .tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
 except ImportError:
-    from app.tray import DesktopLifecycleController, build_tray_icon_image
+    from app.tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
 
 SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
 HUB_HOST = "127.0.0.1"
@@ -184,6 +184,7 @@ def main() -> int:
     tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
     tray_thread.start()
 
+    js_api = DesktopWindowJsApi(controller)
     window = webview.create_window(
         "JeffAutomation",
         url=f"{HUB_URL}/?mode=desktop",
@@ -194,6 +195,7 @@ def main() -> int:
         easy_drag=False,
         shadow=True,
         background_color="#f1f5f9",
+        js_api=js_api,
     )
     controller.attach_window(window)
     window.events.closing += controller.handle_window_closing

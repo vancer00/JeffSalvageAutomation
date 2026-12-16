@@ -96,11 +96,71 @@ def render_pdf_pages_rgb(
     return [img for img, _ in render_pdf_pages_with_text(file_bytes, filename=filename, dpi=dpi)]
 
 
+def encode_vlm_image_bytes(
+    image: Image.Image, max_dim: int = 1600, quality: int = 88
+) -> bytes:
+    """Resize/encode page into compact RGB JPEG for fast LAN VLM inference (#45)."""
+    rgb = image.convert("RGB")
+    if max_dim > 0 and max(rgb.size) > max_dim:
+        scale = max_dim / float(max(rgb.size))
+        new_size = (
+            max(1, int(round(rgb.width * scale))),
+            max(1, int(round(rgb.height * scale))),
+        )
+        rgb = rgb.resize(new_size, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def detect_kind_from_text_layer(text_lines: list[dict[str, Any]]) -> DocumentKind | None:
+    """Deterministically detect TR-13A/TR-13B page kind from PyMuPDF embedded text (#45)."""
+    if not text_lines:
+        return None
+    joined = " ".join(str(ln.get("text", "") or "") for ln in text_lines).lower()
+    if "salvage recertification" in joined and (
+        "submit this copy with title application" in joined
+        or "police officer certification" in joined
+        or "vehicle number inspection" in joined
+    ):
+        return "TR-13B"
+    if "application for salvage vehicle inspection" in joined and (
+        "owner" in joined or "part 1" in joined
+    ):
+        return "TR-13A_P1"
+    if (
+        ("part 3 continued" in joined or "major component part" in joined)
+        and ("date acquired" in joined or "source and address" in joined)
+    ):
+        return "TR-13A_P2"
+    if (
+        "part 4:" in joined or "mechanic certification of salvage vehicle repairs" in joined
+    ) and (
+        "mechanic printed name" in joined
+        or "certificate number" in joined
+        or "facility" in joined
+        or "page 3 of 3" in joined
+    ):
+        return "TR-13A_P3"
+    return None
+
+
 class HttpWorkerClient:
     """HTTP client communicating with the same-LAN 4080 FastAPI worker."""
 
     def __init__(self, store: EphemeralSessionStore) -> None:
         self._store = store
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=120.0, trust_env=False)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     async def check_health(self) -> bool:
         cfg = self._store.load_hub_config()
@@ -108,15 +168,14 @@ class HttpWorkerClient:
         if not url:
             return False
         try:
-            async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
-                resp = await client.get(f"{url}/health")
-                return resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
+            resp = await self._get_client().get(f"{url}/health", timeout=1.5)
+            return resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
         except httpx.HTTPError:
             return False
 
     async def extract_page(
         self,
-        png_bytes: bytes,
+        image_bytes: bytes,
         kind_hint: DocumentKind | None = None,
     ) -> dict[str, Any]:
         cfg = self._store.load_hub_config()
@@ -125,15 +184,20 @@ class HttpWorkerClient:
         if cfg.worker_auth_token:
             headers["Authorization"] = f"Bearer {cfg.worker_auth_token}"
         data = {"kind_hint": kind_hint} if kind_hint else {}
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
-            resp = await client.post(
-                f"{url}/v1/extract-page",
-                headers=headers,
-                files={"file": ("page.png", png_bytes, "image/png")},
-                data=data,
-            )
-            resp.raise_for_status()
-            return resp.json()
+        is_jpeg = image_bytes[:3] == b"\xff\xd8\xff"
+        file_tuple = (
+            ("page.jpg", image_bytes, "image/jpeg")
+            if is_jpeg
+            else ("page.png", image_bytes, "image/png")
+        )
+        resp = await self._get_client().post(
+            f"{url}/v1/extract-page",
+            headers=headers,
+            files={"file": file_tuple},
+            data=data,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
 
 def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
@@ -262,6 +326,145 @@ class IngestionPipeline:
         self._wol_poll_interval = wol_poll_interval
         self._dpi = dpi
         self.gpu_status: GpuStatus = "ready"
+
+    async def aclose(self) -> None:
+        if hasattr(self._worker, "aclose"):
+            await self._worker.aclose()
+
+    def _prepare_case_page_sync(
+        self,
+        img: Image.Image,
+        rel_img: str | None,
+    ) -> tuple[bytes, bytes]:
+        """Encode viewer PNG (optionally saving to session/) + compact 1600px JPEG for VLM."""
+        png_bytes = image_to_png_bytes(img)
+        if rel_img:
+            self._store.save_asset_bytes(rel_img, png_bytes)
+        vlm_bytes = encode_vlm_image_bytes(img)
+        return png_bytes, vlm_bytes
+
+    async def _extract_prepared_pages_concurrent(
+        self,
+        prepared: list[tuple[int, str, bytes, DocumentKind | None]],
+        on_page_done: Callable[[int, str], Awaitable[None]] | None = None,
+    ) -> list[tuple[DocumentKind, dict[str, Any]]]:
+        """Fan out page extraction cleanly with bounded 2-slot RTX 4080 concurrency (#45)."""
+        sem = asyncio.Semaphore(2)
+        completed = 0
+
+        async def _run_one(
+            _idx: int, label: str, vlm_bytes: bytes, hint: DocumentKind | None
+        ) -> tuple[DocumentKind, dict[str, Any]]:
+            nonlocal completed
+            async with sem:
+                res = await self._worker.extract_page(vlm_bytes, kind_hint=hint)
+            completed += 1
+            if on_page_done:
+                await on_page_done(completed, label)
+            kind: DocumentKind = res.get("kind", "Unknown")
+            fields = res.get("fields") or {}
+            return kind, fields
+
+        return list(
+            await asyncio.gather(
+                *[_run_one(idx, lbl, buf, hint) for idx, lbl, buf, hint in prepared]
+            )
+        )
+
+    def _finalize_single_case_sync(
+        self,
+        case_id: str,
+        worker_online: bool,
+        documents: list[DocumentArtifact],
+        page_results: list[
+            tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
+        ],
+    ) -> InspectionCase:
+        """Build Stage A / Stage B case, slice crops, and persist on worker thread."""
+        has_tr13b = any(k == "TR-13B" for _, _, _, _, _, k, _ in page_results)
+        has_tr13a = any(
+            k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, _, k, _ in page_results
+        )
+        stage = "stage_b" if (has_tr13b and not has_tr13a) else "stage_a"
+
+        crops: dict[str, FieldCropMeta] = {}
+        if stage == "stage_b":
+            merged_fields: dict[str, Any] = {}
+            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
+                crops.update(
+                    self._save_template_crops(
+                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                    )
+                )
+                if kind == "TR-13B":
+                    merged_fields.update(fields)
+            stage_b = self._build_stage_b_from_fields(merged_fields)
+            label = (
+                f"TR-13B #{stage_b.control_number}"
+                if stage_b.control_number
+                else f"TR-13B ({documents[0].filename})"
+            )
+            case = InspectionCase(
+                case_id=case_id,
+                stage="stage_b",
+                display_label=label,
+                documents=documents,
+                stage_b=stage_b,
+                crops=crops,
+                manual_fallback=not worker_online,
+            )
+        else:
+            stage_a = StageAData()
+            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
+                crops.update(
+                    self._save_template_crops(
+                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                    )
+                )
+                rev_str = str(fields.get("form_revision", "") or "").strip().lower()
+                is_non_0826 = bool(rev_str) and "08/26" not in rev_str
+                if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
+                    dyn_crops = self._save_dynamic_crops(
+                        case_id, doc_id, pg_idx, img, fields["bboxes"]
+                    )
+                    if kind == "Vehicle_Title":
+                        if "title_state" in dyn_crops:
+                            crops["title_state"] = dyn_crops["title_state"]
+                        for k, meta in dyn_crops.items():
+                            crops.setdefault(k, meta)
+                    elif kind == "TR-13A_P1" and is_non_0826 and not text_lines:
+                        crops.update(dyn_crops)
+                self._apply_extracted_to_stage_a(
+                    stage_a, kind, fields, doc_id, page_index=pg_idx
+                )
+                if (
+                    kind == "TR-13A_P1"
+                    and not fields.get("title_state_inferred", True)
+                    and "title_state" not in crops
+                    and "title_number" in crops
+                ):
+                    crops["title_state"] = crops["title_number"].model_copy(
+                        update={"field": "title_state"}
+                    )
+            stage_a = StageAData.model_validate(stage_a.model_dump())
+            label = (
+                f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
+                if stage_a.owner_name and stage_a.vin
+                else stage_a.owner_name
+                or (f"VIN ...{stage_a.vin[-6:]}" if stage_a.vin else documents[0].filename)
+            )
+            case = InspectionCase(
+                case_id=case_id,
+                stage="stage_a",
+                display_label=label,
+                documents=documents,
+                stage_a=stage_a,
+                crops=crops,
+                manual_fallback=not worker_online,
+            )
+
+        recompute_case_flags(case)
+        return self._store.upsert_case(case)
 
     async def ensure_worker_ready(
         self,
@@ -536,152 +739,124 @@ class IngestionPipeline:
         worker_online = await self.ensure_worker_ready(on_gpu_status)
         case_id = f"case-{uuid.uuid4().hex[:8]}"
 
-        page_results: list[
-            tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
-        ] = []
-        documents: list[DocumentArtifact] = []
+        # Step 1 (offloaded to thread): render PDFs, save viewer PNGs, encode 1600px JPEG for VLM
+        rendered_files: list[dict[str, Any]] = []
+        vlm_jobs: list[tuple[int, str, bytes, DocumentKind | None]] = []
+        meta_per_page: list[tuple[int, int]] = []
         total_files = max(1, len(files))
 
         for file_idx, (filename, raw_bytes) in enumerate(files):
             doc_id = f"doc-{uuid.uuid4().hex[:8]}"
             safe_name = Path(filename or "upload.pdf").name
-            self._store.save_asset_bytes(f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes)
-            pages = render_pdf_pages_with_text(raw_bytes, safe_name, dpi=self._dpi)
+            if on_progress:
+                await on_progress(
+                    case_id,
+                    f"Rendering {safe_name} ({file_idx + 1} of {total_files})...",
+                    0.08 + 0.12 * (file_idx / total_files),
+                )
+            await asyncio.to_thread(
+                self._store.save_asset_bytes,
+                f"cases/{case_id}/pdfs/{doc_id}_{safe_name}",
+                raw_bytes,
+            )
+            pages = await asyncio.to_thread(
+                render_pdf_pages_with_text, raw_bytes, safe_name, dpi=self._dpi
+            )
             page_urls: list[str] = []
-            doc_kind: DocumentKind = "Unknown"
-
+            page_records: list[dict[str, Any]] = []
             for pg_idx, (img, text_lines) in enumerate(pages):
+                rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
+                _, vlm_bytes = await asyncio.to_thread(self._prepare_case_page_sync, img, rel_img)
+                page_urls.append(f"/api/assets/{rel_img}")
+                hint = detect_kind_from_text_layer(text_lines)
+                if worker_online:
+                    job_idx = len(vlm_jobs)
+                    vlm_jobs.append((job_idx, f"{safe_name} p.{pg_idx + 1}", vlm_bytes, hint))
+                    meta_per_page.append((file_idx, pg_idx))
+                page_records.append({
+                    "doc_id": doc_id,
+                    "safe_name": safe_name,
+                    "pg_idx": pg_idx,
+                    "img": img,
+                    "text_lines": text_lines,
+                    "kind": hint or _guess_kind_offline(safe_name, pg_idx, len(pages)),
+                    "fields": {},
+                })
+            rendered_files.append({
+                "doc_id": doc_id,
+                "safe_name": safe_name,
+                "page_urls": page_urls,
+                "pages": page_records,
+            })
+
+        # Step 2: Run 2-page concurrent VLM extraction on 4080 worker
+        if worker_online and vlm_jobs:
+            total_pages = max(1, len(vlm_jobs))
+            if on_progress:
+                await on_progress(
+                    case_id,
+                    f"Extracting {total_pages} page(s) on server...",
+                    0.22,
+                )
+
+            async def _on_pg_done(done_count: int, label: str) -> None:
                 if on_progress:
-                    frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
                     await on_progress(
                         case_id,
-                        f"Extracting {safe_name} (page {pg_idx + 1} of {len(pages)})...",
-                        frac,
+                        f"Extracted {label} ({done_count} of {total_pages})...",
+                        0.22 + 0.68 * (done_count / total_pages),
                     )
-                png_bytes = image_to_png_bytes(img)
-                rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
-                self._store.save_asset_bytes(rel_img, png_bytes)
-                page_urls.append(f"/api/assets/{rel_img}")
 
-                if worker_online:
-                    res = await self._worker.extract_page(png_bytes)
-                    kind: DocumentKind = res.get("kind", "Unknown")
-                    fields = res.get("fields") or {}
-                else:
-                    kind = _guess_kind_offline(safe_name, pg_idx, len(pages))
-                    fields = {}
+            extracted = await self._extract_prepared_pages_concurrent(vlm_jobs, _on_pg_done)
+            for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
+                rendered_files[f_idx]["pages"][pg_idx]["kind"] = kind
+                rendered_files[f_idx]["pages"][pg_idx]["fields"] = fields
 
-                if pg_idx == 0:
-                    doc_kind = kind
-                page_results.append((doc_id, safe_name, pg_idx, img, text_lines, kind, fields))
-
+        page_results: list[
+            tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
+        ] = []
+        documents: list[DocumentArtifact] = []
+        for f_info in rendered_files:
+            pages_list = f_info["pages"]
+            doc_kind: DocumentKind = pages_list[0]["kind"] if pages_list else "Unknown"
             documents.append(
                 DocumentArtifact(
-                    document_id=doc_id,
-                    filename=safe_name,
+                    document_id=f_info["doc_id"],
+                    filename=f_info["safe_name"],
                     kind=doc_kind,
-                    page_count=len(pages),
-                    page_image_urls=page_urls,
+                    page_count=len(pages_list),
+                    page_image_urls=f_info["page_urls"],
                 )
             )
-            if on_progress:
-                await on_progress(case_id, f"Processed {safe_name}", (file_idx + 1) / total_files)
+            for pr in pages_list:
+                page_results.append(
+                    (
+                        pr["doc_id"],
+                        pr["safe_name"],
+                        pr["pg_idx"],
+                        pr["img"],
+                        pr["text_lines"],
+                        pr["kind"],
+                        pr["fields"],
+                    )
+                )
 
-        has_tr13b = any(k == "TR-13B" for _, _, _, _, _, k, _ in page_results)
-        has_tr13a = any(
-            k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, _, k, _ in page_results
+        if on_progress:
+            await on_progress(case_id, "Preparing field crops & validation...", 0.94)
+        return await asyncio.to_thread(
+            self._finalize_single_case_sync,
+            case_id,
+            worker_online,
+            documents,
+            page_results,
         )
-        stage = "stage_b" if (has_tr13b and not has_tr13a) else "stage_a"
 
-        crops: dict[str, FieldCropMeta] = {}
-        if stage == "stage_b":
-            merged_fields: dict[str, Any] = {}
-            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
-                crops.update(
-                    self._save_template_crops(
-                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
-                    )
-                )
-                if kind == "TR-13B":
-                    merged_fields.update(fields)
-            stage_b = self._build_stage_b_from_fields(merged_fields)
-            label = (
-                f"TR-13B #{stage_b.control_number}"
-                if stage_b.control_number
-                else f"TR-13B ({documents[0].filename})"
-            )
-            case = InspectionCase(
-                case_id=case_id,
-                stage="stage_b",
-                display_label=label,
-                documents=documents,
-                stage_b=stage_b,
-                crops=crops,
-                manual_fallback=not worker_online,
-            )
-        else:
-            stage_a = StageAData()
-            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
-                crops.update(
-                    self._save_template_crops(
-                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
-                    )
-                )
-                rev_str = str(fields.get("form_revision", "") or "").strip().lower()
-                is_non_0826 = bool(rev_str) and "08/26" not in rev_str
-                if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
-                    dyn_crops = self._save_dynamic_crops(
-                        case_id, doc_id, pg_idx, img, fields["bboxes"]
-                    )
-                    if kind == "Vehicle_Title":
-                        # Title PDF bounding boxes take priority for title_state
-                        if "title_state" in dyn_crops:
-                            crops["title_state"] = dyn_crops["title_state"]
-                        for k, meta in dyn_crops.items():
-                            crops.setdefault(k, meta)
-                    elif kind == "TR-13A_P1" and is_non_0826 and not text_lines:
-                        crops.update(dyn_crops)
-                self._apply_extracted_to_stage_a(
-                    stage_a, kind, fields, doc_id, page_index=pg_idx
-                )
-                if (
-                    kind == "TR-13A_P1"
-                    and not fields.get("title_state_inferred", True)
-                    and "title_state" not in crops
-                    and "title_number" in crops
-                ):
-                    crops["title_state"] = crops["title_number"].model_copy(
-                        update={"field": "title_state"}
-                    )
-            stage_a = StageAData.model_validate(stage_a.model_dump())
-            label = (
-                f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
-                if stage_a.owner_name and stage_a.vin
-                else stage_a.owner_name
-                or (f"VIN ...{stage_a.vin[-6:]}" if stage_a.vin else documents[0].filename)
-            )
-            case = InspectionCase(
-                case_id=case_id,
-                stage="stage_a",
-                display_label=label,
-                documents=documents,
-                stage_a=stage_a,
-                crops=crops,
-                manual_fallback=not worker_online,
-            )
-
-        recompute_case_flags(case)
-        return self._store.upsert_case(case)
-
-    async def ingest_bulk_batch(
+    def _finalize_bulk_batch_sync(
         self,
-        files: list[tuple[str, bytes]],
-        on_gpu_status: GpuStatusCallback | None = None,
-        on_progress: ProgressCallback | None = None,
+        worker_online: bool,
+        parsed_docs: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Bulk Batch Drop: auto-group TR-13A + Title by VIN/Owner, isolate TR-13B & Receipts."""
-        worker_online = await self.ensure_worker_ready(on_gpu_status)
-
+        """Auto-group TR-13A + Title, isolate TR-13B & Receipts, and save crops on worker thread."""
         created_cases: list[InspectionCase] = []
         created_receipts: list[UnassignedReceipt] = []
 
@@ -694,41 +869,6 @@ class IngestionPipeline:
                     stage_a_by_vin[normalize_vin(existing.stage_a.vin).normalized] = existing
                 if existing.stage_a.owner_name:
                     stage_a_by_owner[existing.stage_a.owner_name.strip().lower()] = existing
-
-        # First pass: classify & extract each uploaded PDF
-        parsed_docs: list[dict[str, Any]] = []
-        total_files = max(1, len(files))
-        for file_idx, (filename, raw_bytes) in enumerate(files):
-            safe_name = Path(filename or "upload.pdf").name
-            pages = render_pdf_pages_with_text(raw_bytes, safe_name, dpi=self._dpi)
-            page_entries = []
-            for pg_idx, (img, text_lines) in enumerate(pages):
-                if on_progress:
-                    frac = (file_idx + (pg_idx / max(1, len(pages)))) / total_files
-                    await on_progress(
-                        "batch",
-                        f"Extracting {safe_name} (page {pg_idx + 1} of {len(pages)})...",
-                        frac,
-                    )
-                png_bytes = image_to_png_bytes(img)
-                if worker_online:
-                    res = await self._worker.extract_page(png_bytes)
-                    kind: DocumentKind = res.get("kind", "Unknown")
-                    fields = res.get("fields") or {}
-                else:
-                    kind = _guess_kind_offline(safe_name, pg_idx, len(pages))
-                    fields = {}
-                page_entries.append((pg_idx, img, text_lines, png_bytes, kind, fields))
-
-            primary_kind: DocumentKind = page_entries[0][4] if page_entries else "Unknown"
-            parsed_docs.append(
-                {
-                    "filename": safe_name,
-                    "raw_bytes": raw_bytes,
-                    "primary_kind": primary_kind,
-                    "pages": page_entries,
-                }
-            )
 
         # Process TR-13A & TR-13B first so Vehicle Titles can merge onto their matching Stage A case
         priority_order = {
@@ -966,6 +1106,85 @@ class IngestionPipeline:
             "unassigned_receipts": created_receipts,
             "manual_fallback": not worker_online,
         }
+
+    async def ingest_bulk_batch(
+        self,
+        files: list[tuple[str, bytes]],
+        on_gpu_status: GpuStatusCallback | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        """Bulk Batch Drop: auto-group TR-13A + Title by VIN/Owner, isolate TR-13B & Receipts."""
+        worker_online = await self.ensure_worker_ready(on_gpu_status)
+
+        parsed_docs: list[dict[str, Any]] = []
+        vlm_jobs: list[tuple[int, str, bytes, DocumentKind | None]] = []
+        meta_per_page: list[tuple[int, int]] = []
+        total_files = max(1, len(files))
+
+        for file_idx, (filename, raw_bytes) in enumerate(files):
+            safe_name = Path(filename or "upload.pdf").name
+            if on_progress:
+                await on_progress(
+                    "batch",
+                    f"Rendering {safe_name} ({file_idx + 1} of {total_files})...",
+                    0.08 + 0.12 * (file_idx / total_files),
+                )
+            pages = await asyncio.to_thread(
+                render_pdf_pages_with_text, raw_bytes, safe_name, dpi=self._dpi
+            )
+            page_entries: list[list[Any]] = []
+            for pg_idx, (img, text_lines) in enumerate(pages):
+                png_bytes, vlm_bytes = await asyncio.to_thread(
+                    self._prepare_case_page_sync, img, None
+                )
+                hint = detect_kind_from_text_layer(text_lines)
+                if worker_online:
+                    job_idx = len(vlm_jobs)
+                    vlm_jobs.append((job_idx, f"{safe_name} p.{pg_idx + 1}", vlm_bytes, hint))
+                    meta_per_page.append((file_idx, pg_idx))
+                kind = hint or _guess_kind_offline(safe_name, pg_idx, len(pages))
+                page_entries.append([pg_idx, img, text_lines, png_bytes, kind, {}])
+
+            parsed_docs.append(
+                {
+                    "filename": safe_name,
+                    "raw_bytes": raw_bytes,
+                    "primary_kind": page_entries[0][4] if page_entries else "Unknown",
+                    "pages": page_entries,
+                }
+            )
+
+        if worker_online and vlm_jobs:
+            total_pages = max(1, len(vlm_jobs))
+            if on_progress:
+                await on_progress(
+                    "batch",
+                    f"Batch extracting {total_pages} page(s) on server...",
+                    0.22,
+                )
+
+            async def _on_pg_done(done_count: int, label: str) -> None:
+                if on_progress:
+                    await on_progress(
+                        "batch",
+                        f"Extracted {label} ({done_count} of {total_pages})...",
+                        0.22 + 0.68 * (done_count / total_pages),
+                    )
+
+            extracted = await self._extract_prepared_pages_concurrent(vlm_jobs, _on_pg_done)
+            for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
+                parsed_docs[f_idx]["pages"][pg_idx][4] = kind
+                parsed_docs[f_idx]["pages"][pg_idx][5] = fields
+
+        for d in parsed_docs:
+            d["pages"] = [tuple(p) for p in d["pages"]]
+            d["primary_kind"] = d["pages"][0][4] if d["pages"] else "Unknown"
+
+        if on_progress:
+            await on_progress("batch", "Grouping vehicles, titles & receipts...", 0.94)
+        return await asyncio.to_thread(
+            self._finalize_bulk_batch_sync, worker_online, parsed_docs
+        )
 
     def assign_receipt_to_case(self, receipt_id: str, case_id: str) -> InspectionCase:
         """Move an Unassigned Receipt onto a Stage A case for side-by-side eyeball matching."""

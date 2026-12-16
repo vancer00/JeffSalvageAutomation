@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     Depends,
@@ -92,6 +95,32 @@ class AssignReceiptRequest(BaseModel):
     receipt_id: str
 
 
+@dataclass
+class _QueuedExtractionJob:
+    job_id: str
+    mode: Literal["single", "batch"]
+    filenames: list[str]
+    file_count: int
+    created_at: str
+    payloads: list[tuple[str, bytes]] = field(default_factory=list)
+    status: Literal["queued", "extracting"] = "queued"
+    step: str = "Queued for extraction..."
+    progress: float = 0.0
+    generation: int = 0
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "mode": self.mode,
+            "filenames": list(self.filenames),
+            "file_count": self.file_count,
+            "status": self.status,
+            "step": self.step,
+            "progress": self.progress,
+            "created_at": self.created_at,
+        }
+
+
 def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for k, v in patch.items():
@@ -122,11 +151,148 @@ def create_hub_app(
         dpi=render_dpi,
     )
     ws_manager = ConnectionManager()
+    job_queue: asyncio.Queue[str] = asyncio.Queue()
+    extraction_jobs: dict[str, _QueuedExtractionJob] = {}
+    queue_worker_task: asyncio.Task[None] | None = None
+    session_generation = 0
+
+    def _serialize_extraction_queue() -> list[dict[str, Any]]:
+        active_first = sorted(
+            extraction_jobs.values(),
+            key=lambda j: (0 if j.status == "extracting" else 1, j.created_at),
+        )
+        return [j.to_public_dict() for j in active_first]
+
+    def _ensure_queue_worker_started() -> None:
+        nonlocal queue_worker_task
+        if queue_worker_task is None or queue_worker_task.done():
+            queue_worker_task = asyncio.create_task(_extraction_queue_worker())
+
+    async def _run_queued_job(job: _QueuedExtractionJob) -> None:
+        job.status = "extracting"
+        job.step = f"Starting extraction for {job.file_count} file(s)..."
+        job.progress = 0.05
+        await ws_manager.broadcast(
+            "extraction_queue_updated",
+            {"extraction_queue": _serialize_extraction_queue()},
+        )
+        await _on_progress(job.job_id, job.step, job.progress, active=True)
+
+        async def _on_job_progress(_cid: str, step: str, progress: float) -> None:
+            job.step = step
+            job.progress = progress
+            await _on_progress(job.job_id, step, progress, active=True)
+            await ws_manager.broadcast(
+                "extraction_queue_updated",
+                {"extraction_queue": _serialize_extraction_queue()},
+            )
+
+        payloads = job.payloads
+        job.payloads = []
+        had_active_before = (
+            store.active_case_id is not None and store.active_case_id in store.cases
+        )
+
+        if job.mode == "single":
+            case = await pipeline.ingest_single_case(
+                payloads, on_gpu_status=_on_gpu_status, on_progress=_on_job_progress
+            )
+            if job.generation != session_generation:
+                store.wipe_case(case.case_id)
+                return
+            await ws_manager.broadcast("queue_updated", _build_queue_payload())
+            if not had_active_before:
+                store.active_case_id = case.case_id
+                store.persist_session_state()
+                await ws_manager.broadcast(
+                    "active_case_changed", {"active_case_id": case.case_id}
+                )
+            await ws_manager.broadcast(
+                "extraction_job_completed",
+                {
+                    "job_id": job.job_id,
+                    "mode": "single",
+                    "case_ids": [case.case_id],
+                    "message": (
+                        f"Extracted {case.display_label or case.case_id} "
+                        f"({job.file_count} file(s)) — ready to review."
+                    ),
+                },
+            )
+        else:
+            result = await pipeline.ingest_bulk_batch(
+                payloads, on_gpu_status=_on_gpu_status, on_progress=_on_job_progress
+            )
+            if job.generation != session_generation:
+                for c in result["cases"]:
+                    store.wipe_case(c.case_id)
+                for r in result["unassigned_receipts"]:
+                    store.wipe_receipt(r.receipt_id)
+                return
+            await ws_manager.broadcast("queue_updated", _build_queue_payload())
+            if result["unassigned_receipts"]:
+                await ws_manager.broadcast(
+                    "unassigned_receipts_updated",
+                    {
+                        "unassigned_receipts": [
+                            r.model_dump(mode="json") for r in store.unassigned_receipts.values()
+                        ]
+                    },
+                )
+            if not had_active_before and result["cases"]:
+                first_id = result["cases"][0].case_id
+                store.active_case_id = first_id
+                store.persist_session_state()
+                await ws_manager.broadcast("active_case_changed", {"active_case_id": first_id})
+            await ws_manager.broadcast(
+                "extraction_job_completed",
+                {
+                    "job_id": job.job_id,
+                    "mode": "batch",
+                    "case_ids": [c.case_id for c in result["cases"]],
+                    "message": (
+                        f"Batch complete: {len(result['cases'])} vehicle case(s), "
+                        f"{len(result['unassigned_receipts'])} unassigned receipt(s)."
+                    ),
+                },
+            )
+
+    async def _extraction_queue_worker() -> None:
+        while True:
+            job_id = await job_queue.get()
+            try:
+                job = extraction_jobs.get(job_id)
+                if job is None or job.generation != session_generation:
+                    continue
+                try:
+                    await _run_queued_job(job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await ws_manager.broadcast(
+                        "extraction_job_failed",
+                        {
+                            "job_id": job.job_id,
+                            "error": f"Extraction failed ({', '.join(job.filenames[:2])}): {exc}",
+                        },
+                    )
+                finally:
+                    job.payloads = []
+                    extraction_jobs.pop(job_id, None)
+                    await ws_manager.broadcast(
+                        "extraction_queue_updated",
+                        {"extraction_queue": _serialize_extraction_queue()},
+                    )
+                    if not extraction_jobs:
+                        await _on_progress(job_id, "Extraction complete", 1.0, active=False)
+            finally:
+                job_queue.task_done()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Immediate 24h stale-session purge on startup + periodic 30-min sweeper
         store.purge_stale_items()
+        _ensure_queue_worker_started()
 
         async def _periodic_sweeper() -> None:
             while True:
@@ -155,6 +321,9 @@ def create_hub_app(
             sweeper_task.cancel()
             if health_task is not None:
                 health_task.cancel()
+            if queue_worker_task is not None:
+                queue_worker_task.cancel()
+            await pipeline.aclose()
 
     app = FastAPI(
         title="JeffAutomation Local Hub",
@@ -274,6 +443,7 @@ def create_hub_app(
     def _build_full_state() -> dict[str, Any]:
         return {
             **_build_queue_payload(),
+            "extraction_queue": _serialize_extraction_queue(),
             "gpu_status": pipeline.gpu_status,
             "officer_profile": store.load_officer_profile().model_dump(mode="json"),
             "hub_config": store.load_hub_config().model_dump(mode="json"),
@@ -303,6 +473,82 @@ def create_hub_app(
     @app.get("/api/state", dependencies=[Depends(verify_local_token)])
     async def get_state() -> dict[str, Any]:
         return _build_full_state()
+
+    async def _enqueue_files(
+        files: list[UploadFile], mode: Literal["single", "batch"]
+    ) -> dict[str, Any]:
+        if not files:
+            raise HTTPException(status_code=400, detail="No files provided")
+        payloads: list[tuple[str, bytes]] = []
+        filenames: list[str] = []
+        for f in files:
+            data = await f.read()
+            if data:
+                name = Path(f.filename or "document.pdf").name
+                payloads.append((name, data))
+                filenames.append(name)
+        if not payloads:
+            raise HTTPException(status_code=400, detail="All uploaded files were empty")
+
+        _ensure_queue_worker_started()
+        job = _QueuedExtractionJob(
+            job_id=f"job-{uuid.uuid4().hex[:8]}",
+            mode=mode,
+            filenames=filenames,
+            file_count=len(payloads),
+            payloads=payloads,
+            created_at=datetime.now(UTC).isoformat(),
+            generation=session_generation,
+        )
+        extraction_jobs[job.job_id] = job
+        await job_queue.put(job.job_id)
+        queue_snap = _serialize_extraction_queue()
+        await ws_manager.broadcast(
+            "extraction_queue_updated", {"extraction_queue": queue_snap}
+        )
+        return {"job": job.to_public_dict(), "extraction_queue": queue_snap}
+
+    @app.post(
+        "/api/cases/enqueue",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(verify_local_token)],
+    )
+    async def enqueue_single_case(
+        files: Annotated[list[UploadFile], File()],
+    ) -> dict[str, Any]:
+        return await _enqueue_files(files, mode="single")
+
+    @app.post(
+        "/api/batch/enqueue",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(verify_local_token)],
+    )
+    async def enqueue_bulk_batch(
+        files: Annotated[list[UploadFile], File()],
+    ) -> dict[str, Any]:
+        return await _enqueue_files(files, mode="batch")
+
+    @app.get("/api/extraction-queue", dependencies=[Depends(verify_local_token)])
+    async def get_extraction_queue() -> dict[str, Any]:
+        return {"extraction_queue": _serialize_extraction_queue()}
+
+    @app.delete("/api/extraction-queue/{job_id}", dependencies=[Depends(verify_local_token)])
+    async def cancel_queued_job(job_id: str) -> dict[str, Any]:
+        job = extraction_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Queued job not found")
+        if job.status != "queued":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot cancel a job that is already extracting",
+            )
+        job.payloads = []
+        extraction_jobs.pop(job_id, None)
+        queue_snap = _serialize_extraction_queue()
+        await ws_manager.broadcast(
+            "extraction_queue_updated", {"extraction_queue": queue_snap}
+        )
+        return {"cancelled": job_id, "extraction_queue": queue_snap}
 
     @app.post("/api/cases/upload", dependencies=[Depends(verify_local_token)])
     async def upload_single_case(
@@ -485,7 +731,16 @@ def create_hub_app(
 
     @app.post("/api/session/purge", dependencies=[Depends(verify_local_token)])
     async def purge_session() -> dict[str, Any]:
-        removed = store.purge_all_session()
+        nonlocal session_generation
+        session_generation += 1
+        for jid in [jid for jid, job in extraction_jobs.items() if job.status == "queued"]:
+            extraction_jobs[jid].payloads = []
+            extraction_jobs.pop(jid, None)
+        removed = await asyncio.to_thread(store.purge_all_session)
+        await ws_manager.broadcast(
+            "extraction_queue_updated",
+            {"extraction_queue": _serialize_extraction_queue()},
+        )
         await ws_manager.broadcast("session_purged", {"removed_count": removed})
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
         return {"purged": True, "removed_count": removed}

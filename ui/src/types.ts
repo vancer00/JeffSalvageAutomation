@@ -150,6 +150,17 @@ export interface ExtractionProgress {
   progress: number;
 }
 
+export interface QueuedExtractionJob {
+  job_id: string;
+  mode: "single" | "batch";
+  filenames: string[];
+  file_count: number;
+  status: "queued" | "extracting";
+  step: string;
+  progress: number;
+  created_at: string;
+}
+
 export interface CropFocusTarget {
   documentId: string;
   pageIndex: number;
@@ -257,6 +268,7 @@ export interface HubStateSnapshot {
   cases: InspectionCase[];
   unassigned_receipts: UnassignedReceipt[];
   reconciliations?: Record<string, ReceiptReconciliation>;
+  extraction_queue?: QueuedExtractionJob[];
   gpu_status: GpuStatus;
   officer_profile: OfficerProfile;
   hub_config: HubConfig;

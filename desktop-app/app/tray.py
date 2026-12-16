@@ -282,3 +282,38 @@ class DesktopLifecycleController:
                 pass
         self._shutdown_server_callback()
         return removed
+
+
+class DesktopWindowJsApi:
+    """In-process pywebview JS API so drag/resize/chrome never block on Local Hub HTTP (#43).
+
+    Only public methods without leading underscores are exposed by pywebview on
+    `window.pywebview.api`.
+    """
+
+    def __init__(self, controller: DesktopLifecycleController) -> None:
+        self._controller = controller
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "desktop_controls": True,
+            "maximized": bool(self._controller.is_maximized),
+        }
+
+    def start_drag(self) -> bool:
+        return bool(self._controller.start_native_drag())
+
+    def start_resize(self, edge: str = "se") -> bool:
+        return bool(self._controller.start_native_resize(edge))
+
+    def minimize(self) -> bool:
+        self._controller.minimize_window()
+        return True
+
+    def toggle_maximize(self) -> dict[str, Any]:
+        maximized = bool(self._controller.toggle_maximize_window())
+        return {"ok": True, "maximized": maximized}
+
+    def close(self) -> bool:
+        self._controller.handle_window_closing()
+        return True

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     One-time setup script for the LAN Ryzen 9 7950X + RTX 4080 inference PC (Issue #7).
-    - Verifies Python .venv, Ollama, and qwen2.5vl:7b model
+    - Verifies Python .venv, Ollama, and qwen3-vl:4b-instruct model
     - Generates a strong random INFERENCE_AUTH_TOKEN in .env if missing
     - Registers a hidden Windows Scheduled Task to auto-start on logon
     - Adds a LAN-only (LocalSubnet) Windows Firewall rule for TCP 47822
@@ -33,14 +33,14 @@ Write-Host "[1/5] Installing shared package + inference-worker dependencies..."
 & $VenvPython -m pip install -q -r (Join-Path $RepoRoot "inference-worker\requirements.txt")
 
 # 2. Verify Ollama & vision model
-Write-Host "[2/5] Checking Ollama & qwen2.5vl:7b..."
+Write-Host "[2/5] Checking Ollama & qwen3-vl:4b-instruct..."
 $OllamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
 if (-not (Test-Path $OllamaExe)) {
     $cmd = Get-Command ollama -ErrorAction SilentlyContinue
     if ($cmd) { $OllamaExe = $cmd.Source }
 }
 if (-not $OllamaExe -or -not (Test-Path $OllamaExe)) {
-    Write-Warning "Ollama not found. Install Ollama and run: ollama pull qwen2.5vl:7b"
+    Write-Warning "Ollama not found. Install Ollama and run: ollama pull qwen3-vl:4b-instruct"
 } else {
     Write-Host "  Found Ollama: $OllamaExe"
 }

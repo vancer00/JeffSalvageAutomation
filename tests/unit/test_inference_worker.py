@@ -232,3 +232,35 @@ def test_vehicle_title_prefers_issuing_header_nj_over_conflicting_fl() -> None:
     assert body["fields"]["title_state"] == "NJ"
     assert body["fields"]["title_state_inferred"] is False
     assert body["fields"]["police_complaint_number"] == "26-00419"
+
+
+def test_worker_defaults_qwen3vl_4b_instruct_and_handles_nondict_parts_and_jpeg() -> None:
+    """Verify qwen3-vl:4b-instruct defaults, parts_labeling guard, and JPEG upload (#45)."""
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    assert cfg_mod.WorkerSettings(auth_token="x").ollama_vision_model == "qwen3-vl:4b-instruct"
+    assert cfg_mod.WorkerSettings(auth_token="x").ollama_keep_alive == "10m"
+
+    mock = MockVisionClient(
+        [
+            {
+                "control_number": "540888",
+                "public_vin": "1HGCM82633A004352",
+                "requires_parts_labeling": False,
+                "parts_labeling": "",
+            }
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 1000), (255, 255, 255)).save(buf, format="JPEG", quality=85)
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("page.jpg", buf.getvalue(), "image/jpeg")},
+        data={"kind_hint": "TR-13B"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["fields"]["parts_labeling_items"] == []

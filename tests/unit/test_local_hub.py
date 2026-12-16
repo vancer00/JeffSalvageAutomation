@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import io
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from shared.schemas import DocumentKind, InspectionCase, OfficerProfile, StageAData
 
@@ -354,3 +358,117 @@ def test_bulk_batch_grouping_receipt_assignment_and_websocket_sync(tmp_path: Pat
         assert purge.status_code == 200
         _next_of_type(ws_desktop, "session_purged")
         _next_of_type(ws_ext, "session_purged")
+
+
+def test_text_layer_kind_detection_and_vlm_jpeg_scaling() -> None:
+    """Verify deterministic TR-13A/B text-layer kind_hint and 1600px JPEG encoding (#45)."""
+    _load_hub_modules()
+    ing_mod = importlib.import_module("local_hub_pkg.ingestion")
+
+    big = Image.new("RGB", (2550, 3300), (255, 255, 255))
+    vlm_bytes = ing_mod.encode_vlm_image_bytes(big, max_dim=1600, quality=88)
+    assert vlm_bytes[:3] == b"\xff\xd8\xff"
+    with Image.open(io.BytesIO(vlm_bytes)) as dec:
+        assert max(dec.size) == 1600
+
+    tr13a_blank = REPO_ROOT / "forms" / "templates" / "TR-13A_0826_blank.pdf"
+    tr13b_blank = REPO_ROOT / "forms" / "templates" / "TR-13B_0417_blank.pdf"
+    if tr13a_blank.exists() and tr13b_blank.exists():
+        p_a = ing_mod.render_pdf_pages_with_text(tr13a_blank.read_bytes(), "tr13a.pdf", dpi=72)
+        assert ing_mod.detect_kind_from_text_layer(p_a[0][1]) == "TR-13A_P1"
+        assert ing_mod.detect_kind_from_text_layer(p_a[1][1]) == "TR-13A_P2"
+        assert ing_mod.detect_kind_from_text_layer(p_a[2][1]) == "TR-13A_P3"
+
+        p_b = ing_mod.render_pdf_pages_with_text(tr13b_blank.read_bytes(), "tr13b.pdf", dpi=72)
+        assert ing_mod.detect_kind_from_text_layer(p_b[0][1]) == "TR-13B"
+
+
+def test_non_blocking_multi_vehicle_extraction_queue(tmp_path: Path) -> None:
+    """Verify back-to-back queuing, non-blocking cancel, and completion (#42, #43)."""
+    _, _, main_mod = _load_hub_modules()
+
+    release_first = asyncio.Event()
+    calls: list[int] = []
+
+    class GatedWorker:
+        async def check_health(self) -> bool:
+            return True
+
+        async def extract_page(
+            self, _img_bytes: bytes, kind_hint: DocumentKind | None = None
+        ) -> dict[str, Any]:
+            idx = len(calls)
+            calls.append(idx)
+            if idx == 0:
+                await release_first.wait()
+            return {
+                "kind": "TR-13B",
+                "fields": {
+                    "control_number": f"54088{idx}",
+                    "public_vin": "1HGCM82633A004352",
+                    "public_vin_plate_missing_checked": False,
+                },
+            }
+
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "queue_test",
+        worker_client=GatedWorker(),
+        render_dpi=72,
+    )
+
+    with TestClient(app) as client:
+        # Enqueue Vehicle 1 -> returns 202 immediately while gated
+        r1 = client.post(
+            "/api/cases/enqueue",
+            files=[("files", ("v1.pdf", _make_pdf_bytes("V1"), "application/pdf"))],
+        )
+        assert r1.status_code == 202
+        job1_id = r1.json()["job"]["job_id"]
+
+        # Wait briefly until Job 1 transitions to "extracting" on the background worker
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            q_now = client.get("/api/extraction-queue").json()["extraction_queue"]
+            if q_now and q_now[0]["status"] == "extracting":
+                break
+            time.sleep(0.02)
+
+        # Drop Vehicle 2 and Vehicle 3 while Vehicle 1 is still extracting!
+        r2 = client.post(
+            "/api/cases/enqueue",
+            files=[("files", ("v2.pdf", _make_pdf_bytes("V2"), "application/pdf"))],
+        )
+        r3 = client.post(
+            "/api/cases/enqueue",
+            files=[("files", ("v3.pdf", _make_pdf_bytes("V3"), "application/pdf"))],
+        )
+        assert r2.status_code == 202
+        assert r3.status_code == 202
+        job2_id = r2.json()["job"]["job_id"]
+        job3_id = r3.json()["job"]["job_id"]
+
+        state = client.get("/api/state").json()
+        assert len(state["extraction_queue"]) == 3
+        assert state["extraction_queue"][0]["job_id"] == job1_id
+        assert state["extraction_queue"][0]["status"] == "extracting"
+        assert [j["status"] for j in state["extraction_queue"][1:]] == ["queued", "queued"]
+
+        # Active job cannot be cancelled (409), pending Job 2 CAN be cancelled cleanly
+        assert client.delete(f"/api/extraction-queue/{job1_id}").status_code == 409
+        del_r2 = client.delete(f"/api/extraction-queue/{job2_id}")
+        assert del_r2.status_code == 200
+        assert [j["job_id"] for j in del_r2.json()["extraction_queue"]] == [job1_id, job3_id]
+
+        # Let Job 1 finish -> Job 1 & Job 3 both complete; Vehicle 1 stays active
+        release_first.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = client.get("/api/state").json()
+            if len(st["cases"]) == 2 and st["extraction_queue"] == []:
+                break
+            time.sleep(0.03)
+
+        final_state = client.get("/api/state").json()
+        assert final_state["extraction_queue"] == []
+        assert len(final_state["cases"]) == 2
+        assert final_state["active_case_id"] == final_state["cases"][0]["case_id"]

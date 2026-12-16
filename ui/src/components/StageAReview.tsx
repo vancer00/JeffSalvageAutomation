@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import { copyTextToClipboard } from "../api";
 import type {
   FieldCropMeta,
   InspectionCase,
@@ -7,7 +6,7 @@ import type {
   ReceiptReconciliation,
   StageAData
 } from "../types";
-import { FieldWithCrop } from "./FieldWithCrop";
+import { CopyButton, FieldWithCrop } from "./FieldWithCrop";
 
 interface StageAReviewProps {
   caseData: InspectionCase;
@@ -52,15 +51,6 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 }) => {
   const a: StageAData = caseData.stage_a!;
   const [tab, setTab] = useState<StageATab>("A1");
-  const [copiedKey, setCopiedKey] = useState<string>("");
-
-  const handleCopyComment = async (key: string, text: string) => {
-    const ok = await copyTextToClipboard(text);
-    if (ok) {
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1500);
-    }
-  };
 
   const docPageCount = (docId: string): number =>
     caseData.documents.find((d) => d.document_id === docId)?.page_count ?? 1;
@@ -90,17 +80,6 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
   }, [activePortalPage]);
 
   const flagsFor = (field: string) => caseData.flags.filter((f) => f.field === field);
-
-  const renderCopyBtn = (key: string, text: string) => (
-    <button
-      type="button"
-      className={`copy-btn ${copiedKey === key ? "copied" : ""}`}
-      disabled={!text.trim()}
-      onClick={() => void handleCopyComment(key, text)}
-    >
-      {copiedKey === key ? "✓ Copied" : "Copy"}
-    </button>
-  );
 
   const missingReceiptsCount = reconciliation?.missing_count ?? 0;
 
@@ -172,6 +151,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Owner Phone Number (Quick-Paste from Email or Old TR-13A)"
+            copyValue={a.owner_phone}
             badge={
               <span className="muted">
                 {a.owner_phone_source === "form"
@@ -202,6 +182,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             }
             crop={caseData.crops.owner_name_and_dln}
             onFocusCrop={onFocusCrop}
+            copyValue={a.ownership_type === "Business" ? a.owner_name : undefined}
             badge={
               <button
                 type="button"
@@ -221,27 +202,45 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               />
             ) : (
               <div className="row-3">
-                <input
-                  placeholder="First Name"
-                  value={a.owner_first_name}
-                  onChange={(e) =>
-                    handleIndividualNameChange("owner_first_name", e.target.value)
-                  }
-                />
-                <input
-                  placeholder="Middle (Optional)"
-                  value={a.owner_middle_name}
-                  onChange={(e) =>
-                    handleIndividualNameChange("owner_middle_name", e.target.value)
-                  }
-                />
-                <input
-                  placeholder="Last Name"
-                  value={a.owner_last_name}
-                  onChange={(e) =>
-                    handleIndividualNameChange("owner_last_name", e.target.value)
-                  }
-                />
+                <div className="split-field-col">
+                  <div className="split-field-head">
+                    <span className="muted">First</span>
+                    <CopyButton value={a.owner_first_name} />
+                  </div>
+                  <input
+                    placeholder="First Name"
+                    value={a.owner_first_name}
+                    onChange={(e) =>
+                      handleIndividualNameChange("owner_first_name", e.target.value)
+                    }
+                  />
+                </div>
+                <div className="split-field-col">
+                  <div className="split-field-head">
+                    <span className="muted">Middle</span>
+                    <CopyButton value={a.owner_middle_name} />
+                  </div>
+                  <input
+                    placeholder="Middle (Optional)"
+                    value={a.owner_middle_name}
+                    onChange={(e) =>
+                      handleIndividualNameChange("owner_middle_name", e.target.value)
+                    }
+                  />
+                </div>
+                <div className="split-field-col">
+                  <div className="split-field-head">
+                    <span className="muted">Last</span>
+                    <CopyButton value={a.owner_last_name} />
+                  </div>
+                  <input
+                    placeholder="Last Name"
+                    value={a.owner_last_name}
+                    onChange={(e) =>
+                      handleIndividualNameChange("owner_last_name", e.target.value)
+                    }
+                  />
+                </div>
               </div>
             )}
           </FieldWithCrop>
@@ -254,11 +253,17 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             <div className="muted">Auto-filled from Officer Static Profile</div>
             <div className="row-2" style={{ marginTop: 6 }}>
               <div>
-                <div className="muted">Officer&apos;s Agency</div>
+                <div className="split-field-head">
+                  <span className="muted">Officer&apos;s Agency</span>
+                  <CopyButton value={profile.agency} />
+                </div>
                 <strong>{profile.agency || "(Set in Officer Profile)"}</strong>
               </div>
               <div>
-                <div className="muted">Officer&apos;s Rank</div>
+                <div className="split-field-head">
+                  <span className="muted">Officer&apos;s Rank</span>
+                  <CopyButton value={profile.rank} />
+                </div>
                 <strong>{profile.rank || "(Set in Officer Profile)"}</strong>
               </div>
             </div>
@@ -268,7 +273,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             label="Police Complaint Number (Handwritten on Title if Present)"
             crop={caseData.crops.police_complaint_number}
             onFocusCrop={onFocusCrop}
-            badge={renderCopyBtn("complaint_num", a.police_complaint_number)}
+            copyValue={a.police_complaint_number}
           >
             <input
               className="mono"
@@ -286,6 +291,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             label="Street Address"
             crop={caseData.crops.owner_street}
             onFocusCrop={onFocusCrop}
+            copyValue={a.owner_address.street}
           >
             <input
               value={a.owner_address.street}
@@ -299,6 +305,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="City"
               crop={caseData.crops.owner_city}
               onFocusCrop={onFocusCrop}
+              copyValue={a.owner_address.city}
             >
               <input
                 value={a.owner_address.city}
@@ -311,6 +318,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="State"
               crop={caseData.crops.owner_state}
               onFocusCrop={onFocusCrop}
+              copyValue={a.owner_address.state}
             >
               <input
                 value={a.owner_address.state}
@@ -329,6 +337,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="ZIP Code"
               crop={caseData.crops.owner_zip}
               onFocusCrop={onFocusCrop}
+              copyValue={a.owner_address.zip_code}
             >
               <input
                 value={a.owner_address.zip_code}
@@ -341,7 +350,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </FieldWithCrop>
           </div>
           <div className="row-3">
-            <FieldWithCrop label="Unit Type (Optional)">
+            <FieldWithCrop label="Unit Type (Optional)" copyValue={a.owner_address.unit_type}>
               <input
                 placeholder="APT / STE / UNIT"
                 value={a.owner_address.unit_type}
@@ -352,7 +361,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="Unit Number (Optional)">
+            <FieldWithCrop label="Unit Number (Optional)" copyValue={a.owner_address.unit_number}>
               <input
                 value={a.owner_address.unit_number}
                 onChange={(e) =>
@@ -362,7 +371,10 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="Address Line 2 (Optional)">
+            <FieldWithCrop
+              label="Address Line 2 (Optional)"
+              copyValue={a.owner_address.address_line_2}
+            >
               <input
                 value={a.owner_address.address_line_2}
                 onChange={(e) =>
@@ -384,15 +396,13 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             flags={flagsFor("vin")}
             onApplySuggestion={(sug) => onPatchStageA({ vin: sug })}
             onFocusCrop={onFocusCrop}
+            copyValue={a.vin}
             badge={
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                {a.mechanic_page3_vin && (
-                  <span className="muted">
-                    P3 VIN: <strong className="mono">{a.mechanic_page3_vin}</strong>
-                  </span>
-                )}
-                {renderCopyBtn("vin", a.vin)}
-              </div>
+              a.mechanic_page3_vin ? (
+                <span className="muted">
+                  P3 VIN: <strong className="mono">{a.mechanic_page3_vin}</strong>
+                </span>
+              ) : undefined
             }
           >
             <input
@@ -407,7 +417,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="Vehicle Title Number"
               crop={caseData.crops.title_number}
               onFocusCrop={onFocusCrop}
-              badge={renderCopyBtn("title_num", a.title_number)}
+              copyValue={a.title_number}
             >
               <input
                 className="mono"
@@ -419,6 +429,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               label="Vehicle Title State"
               crop={caseData.crops.title_state}
               onFocusCrop={onFocusCrop}
+              copyValue={a.title_state}
             >
               <input
                 value={a.title_state}
@@ -440,6 +451,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 : caseData.crops.mechanic_1_cert_number
             }
             onFocusCrop={onFocusCrop}
+            copyValue={a.mechanic_number}
             badge={
               a.mechanics.length > 1 ? (
                 <select
@@ -473,34 +485,51 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             label="Applicant Driver's License / State ID (Always collected — even for Businesses)"
             crop={caseData.crops.owner_name_and_dln}
             onFocusCrop={onFocusCrop}
-            badge={renderCopyBtn("dln", a.applicant_dln)}
+            copyValue={a.has_dln ? a.applicant_dln : ""}
           >
             <div className="row-3">
-              <select
-                value={a.has_dln ? "yes" : "no"}
-                onChange={(e) => onPatchStageA({ has_dln: e.target.value === "yes" })}
-              >
-                <option value="yes">Has DLN/PID: Yes</option>
-                <option value="no">Has DLN/PID: No</option>
-              </select>
-              <input
-                placeholder="State (MI)"
-                disabled={!a.has_dln}
-                value={a.dln_state}
-                onChange={(e) => onPatchStageA({ dln_state: e.target.value.toUpperCase() })}
-              />
-              <input
-                className="mono"
-                placeholder="DLN / PID #"
-                disabled={!a.has_dln}
-                value={a.applicant_dln}
-                onChange={(e) =>
-                  onPatchStageA({
-                    applicant_dln: e.target.value.toUpperCase(),
-                    ...(a.dln_state === "MI" ? { mi_dln: e.target.value.toUpperCase() } : {})
-                  })
-                }
-              />
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">Status</span>
+                </div>
+                <select
+                  value={a.has_dln ? "yes" : "no"}
+                  onChange={(e) => onPatchStageA({ has_dln: e.target.value === "yes" })}
+                >
+                  <option value="yes">Has DLN/PID: Yes</option>
+                  <option value="no">Has DLN/PID: No</option>
+                </select>
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">State</span>
+                  <CopyButton value={a.has_dln ? a.dln_state : ""} />
+                </div>
+                <input
+                  placeholder="State (MI)"
+                  disabled={!a.has_dln}
+                  value={a.dln_state}
+                  onChange={(e) => onPatchStageA({ dln_state: e.target.value.toUpperCase() })}
+                />
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">DLN / PID #</span>
+                  <CopyButton value={a.has_dln ? a.applicant_dln : ""} />
+                </div>
+                <input
+                  className="mono"
+                  placeholder="DLN / PID #"
+                  disabled={!a.has_dln}
+                  value={a.applicant_dln}
+                  onChange={(e) =>
+                    onPatchStageA({
+                      applicant_dln: e.target.value.toUpperCase(),
+                      ...(a.dln_state === "MI" ? { mi_dln: e.target.value.toUpperCase() } : {})
+                    })
+                  }
+                />
+              </div>
             </div>
           </FieldWithCrop>
         </div>
@@ -678,14 +707,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
               <div className="note-entry-header">
                 <span className="note-location-badge">TR-13A Page 1 · Part 2 Explanation</span>
                 <div className="note-entry-actions">
-                  <button
-                    type="button"
-                    className={`copy-btn ${copiedKey === "part2" ? "copied" : ""}`}
-                    disabled={!a.tr13a_repairs_explanation.trim()}
-                    onClick={() => void handleCopyComment("part2", a.tr13a_repairs_explanation)}
-                  >
-                    {copiedKey === "part2" ? "✓ Copied" : "Copy"}
-                  </button>
+                  <CopyButton value={a.tr13a_repairs_explanation} />
                   {(caseData.crops.repairs_explanation || tr13aDoc) &&
                     (onFocusCrop || onJumpToDocument) && (
                       <button
@@ -716,15 +738,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                     TR-13A Page 3 · Part 4 Mechanic Inspected
                   </span>
                   <div className="note-entry-actions">
-                    <button
-                      type="button"
-                      className={`copy-btn ${copiedKey === "part4" ? "copied" : ""}`}
-                      onClick={() =>
-                        void handleCopyComment("part4", a.tr13a_part4_repairs_inspected)
-                      }
-                    >
-                      {copiedKey === "part4" ? "✓ Copied" : "Copy"}
-                    </button>
+                    <CopyButton value={a.tr13a_part4_repairs_inspected} />
                     {(caseData.crops.part4_repairs_inspected || tr13aDoc) &&
                       (onFocusCrop || onJumpToDocument) && (
                         <button

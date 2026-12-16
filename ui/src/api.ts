@@ -3,7 +3,8 @@ import type {
   HubStateSnapshot,
   InspectionCase,
   OfficerProfile,
-  PortalMappings
+  PortalMappings,
+  QueuedExtractionJob
 } from "./types";
 
 const DEFAULT_HUB_ORIGIN = "http://127.0.0.1:47821";
@@ -70,6 +71,35 @@ export async function uploadBulkBatch(files: File[]): Promise<{
   return apiJson("/api/batch/upload", { method: "POST", body: fd });
 }
 
+export async function enqueueSingleCase(files: File[]): Promise<{
+  job: QueuedExtractionJob;
+  extraction_queue: QueuedExtractionJob[];
+}> {
+  const fd = new FormData();
+  for (const f of files) {
+    fd.append("files", f, f.name);
+  }
+  return apiJson("/api/cases/enqueue", { method: "POST", body: fd });
+}
+
+export async function enqueueBulkBatch(files: File[]): Promise<{
+  job: QueuedExtractionJob;
+  extraction_queue: QueuedExtractionJob[];
+}> {
+  const fd = new FormData();
+  for (const f of files) {
+    fd.append("files", f, f.name);
+  }
+  return apiJson("/api/batch/enqueue", { method: "POST", body: fd });
+}
+
+export async function cancelQueuedExtraction(jobId: string): Promise<{
+  cancelled: string;
+  extraction_queue: QueuedExtractionJob[];
+}> {
+  return apiJson(`/api/extraction-queue/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+}
+
 export async function selectCase(caseId: string): Promise<void> {
   await apiJson(`/api/cases/${encodeURIComponent(caseId)}/select`, { method: "POST" });
 }
@@ -134,30 +164,96 @@ export async function savePortalMappings(mappings: PortalMappings): Promise<Port
   });
 }
 
+interface PywebviewWindowApi {
+  get_state?: () => Promise<{ desktop_controls: boolean; maximized: boolean }>;
+  minimize?: () => Promise<boolean>;
+  toggle_maximize?: () => Promise<{ ok?: boolean; maximized: boolean }>;
+  close?: () => Promise<boolean>;
+  start_drag?: () => Promise<boolean>;
+  start_resize?: (edge: string) => Promise<boolean>;
+}
+
+function getNativeWindowApi(): PywebviewWindowApi | undefined {
+  return (window as unknown as { pywebview?: { api?: PywebviewWindowApi } }).pywebview?.api;
+}
+
 export async function fetchWindowState(): Promise<{
   desktop_controls: boolean;
   maximized: boolean;
 }> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.get_state) {
+    try {
+      return await nativeApi.get_state();
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   return apiJson("/api/window/state");
 }
 
 export async function minimizeDesktopWindow(): Promise<void> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.minimize) {
+    try {
+      await nativeApi.minimize();
+      return;
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   await apiJson("/api/window/minimize", { method: "POST" });
 }
 
 export async function toggleMaximizeDesktopWindow(): Promise<{ maximized: boolean }> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.toggle_maximize) {
+    try {
+      const res = await nativeApi.toggle_maximize();
+      return { maximized: Boolean(res?.maximized) };
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   return apiJson("/api/window/toggle-maximize", { method: "POST" });
 }
 
 export async function closeDesktopWindow(): Promise<void> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.close) {
+    try {
+      await nativeApi.close();
+      return;
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   await apiJson("/api/window/close", { method: "POST" });
 }
 
 export async function startDesktopWindowDrag(): Promise<void> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.start_drag) {
+    try {
+      await nativeApi.start_drag();
+      return;
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   await fetch(`${getHubOrigin()}/api/window/start-drag`, { method: "POST" }).catch(() => {});
 }
 
 export async function startDesktopWindowResize(edge: string): Promise<void> {
+  const nativeApi = getNativeWindowApi();
+  if (nativeApi?.start_resize) {
+    try {
+      await nativeApi.start_resize(edge);
+      return;
+    } catch {
+      // Fall back to HTTP below
+    }
+  }
   await fetch(`${getHubOrigin()}/api/window/start-resize?edge=${encodeURIComponent(edge)}`, {
     method: "POST"
   }).catch(() => {});

@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   assignReceipt,
+  cancelQueuedExtraction,
   closeDesktopWindow,
   connectHubWebSocket,
   detectUiMode,
+  enqueueBulkBatch,
+  enqueueSingleCase,
   fetchHubState,
   fetchWindowState,
   minimizeDesktopWindow,
@@ -15,8 +18,6 @@ import {
   startDesktopWindowDrag,
   startDesktopWindowResize,
   toggleMaximizeDesktopWindow,
-  uploadBulkBatch,
-  uploadSingleCase,
   wipeCase
 } from "./api";
 import { DropZones } from "./components/DropZones";
@@ -35,6 +36,7 @@ import type {
   InspectionCase,
   OfficerProfile,
   PortalMappings,
+  QueuedExtractionJob,
   ReceiptReconciliation,
   UnassignedReceipt
 } from "./types";
@@ -97,7 +99,7 @@ export const App: React.FC = () => {
   const [profile, setProfile] = useState<OfficerProfile>(EMPTY_PROFILE);
   const [hubConfig, setHubConfig] = useState<HubConfig>(EMPTY_HUB_CONFIG);
   const [portalMappings, setPortalMappings] = useState<PortalMappings>({ origin: "", pages: {} });
-  const [busy, setBusy] = useState(false);
+  const [extractionQueue, setExtractionQueue] = useState<QueuedExtractionJob[]>([]);
   const [extractionProgress, setExtractionProgress] = useState<ExtractionProgress>({
     active: false,
     step: "",
@@ -124,6 +126,7 @@ export const App: React.FC = () => {
     setActiveCaseId(snap.active_case_id ?? snap.cases?.[0]?.case_id ?? null);
     setUnassignedReceipts(snap.unassigned_receipts ?? []);
     if (snap.reconciliations) setReconciliations(snap.reconciliations);
+    setExtractionQueue(snap.extraction_queue ?? []);
     setGpuStatus(snap.gpu_status ?? "offline");
     if (snap.officer_profile) setProfile(snap.officer_profile);
     if (snap.hub_config) setHubConfig({ ...EMPTY_HUB_CONFIG, ...snap.hub_config });
@@ -154,14 +157,17 @@ export const App: React.FC = () => {
           if (p.reconciliations) {
             setReconciliations(p.reconciliations as Record<string, ReceiptReconciliation>);
           }
+        } else if (event.type === "extraction_queue_updated") {
+          setExtractionQueue((p.extraction_queue as QueuedExtractionJob[]) ?? []);
+        } else if (event.type === "extraction_job_completed") {
+          showToast(String(p.message || "Extraction complete — case ready to review."));
+        } else if (event.type === "extraction_job_failed") {
+          setErrorBanner(String(p.error || "Extraction failed"));
         } else if (event.type === "case_extraction_progress") {
           const isActive = p.active !== false;
           const step = String(p.step || "Extracting document...");
           const progress = Number(p.progress ?? 0);
           setExtractionProgress({ active: isActive, step, progress });
-          if (!isActive) {
-            showToast("Extraction complete — case ready to review.");
-          }
         } else if (event.type === "case_updated" && p.case) {
           const updated = p.case as InspectionCase;
           setCases((prev) => prev.map((c) => (c.case_id === updated.case_id ? updated : c)));
@@ -188,6 +194,8 @@ export const App: React.FC = () => {
           setCases([]);
           setUnassignedReceipts([]);
           setReconciliations({});
+          setExtractionQueue([]);
+          setExtractionProgress({ active: false, step: "", progress: 0 });
           setActiveCaseId(null);
           setFocusTarget(null);
         }
@@ -218,42 +226,31 @@ export const App: React.FC = () => {
   };
 
   const handleUploadSingle = async (files: File[]) => {
-    setBusy(true);
     setErrorBanner("");
-    setExtractionProgress({
-      active: true,
-      step: `Uploading ${files.length} PDF(s) to Local Hub & extraction server...`,
-      progress: 0.08
-    });
     try {
-      await uploadSingleCase(files);
-      showToast(`Extracted ${files.length} file(s) — ready to review.`);
+      const res = await enqueueSingleCase(files);
+      setExtractionQueue(res.extraction_queue ?? []);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setBusy(false);
-      setExtractionProgress({ active: false, step: "", progress: 0 });
+      setErrorBanner(err instanceof Error ? err.message : "Failed to queue vehicle case");
     }
   };
 
   const handleUploadBulk = async (files: File[]) => {
-    setBusy(true);
     setErrorBanner("");
-    setExtractionProgress({
-      active: true,
-      step: `Batch extracting ${files.length} PDF(s) on server...`,
-      progress: 0.08
-    });
     try {
-      const res = await uploadBulkBatch(files);
-      showToast(
-        `Batch complete: ${res.cases.length} vehicle case(s), ${res.unassigned_receipts.length} unassigned receipt(s).`
-      );
+      const res = await enqueueBulkBatch(files);
+      setExtractionQueue(res.extraction_queue ?? []);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Bulk upload failed");
-    } finally {
-      setBusy(false);
-      setExtractionProgress({ active: false, step: "", progress: 0 });
+      setErrorBanner(err instanceof Error ? err.message : "Failed to queue bulk batch");
+    }
+  };
+
+  const handleCancelQueuedJob = async (jobId: string) => {
+    try {
+      const res = await cancelQueuedExtraction(jobId);
+      setExtractionQueue(res.extraction_queue ?? []);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Could not cancel queued job");
     }
   };
 
@@ -331,8 +328,11 @@ export const App: React.FC = () => {
         ? "Waking Server..."
         : "Server Disconnected";
 
-  const showExtractionBanner = busy || extractionProgress.active;
-  const pct = Math.max(8, Math.min(100, Math.round((extractionProgress.progress || 0.1) * 100)));
+  const activeQueueJob = extractionQueue.find((j) => j.status === "extracting") ?? extractionQueue[0] ?? null;
+  const pendingQueueCount = extractionQueue.filter((j) => j.status === "queued").length;
+  const showExtractionBanner = extractionQueue.length > 0 || extractionProgress.active;
+  const rawProgress = activeQueueJob ? activeQueueJob.progress : extractionProgress.progress;
+  const pct = Math.max(8, Math.min(100, Math.round((rawProgress || 0.1) * 100)));
 
   const queueList = (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -597,8 +597,13 @@ export const App: React.FC = () => {
               <span>
                 {gpuStatus === "waking"
                   ? "Waking extraction server via Wake-on-LAN..."
-                  : extractionProgress.step || "Extracting documents on server..."}
+                  : activeQueueJob?.step || extractionProgress.step || "Extracting documents on server..."}
               </span>
+              {pendingQueueCount > 0 && (
+                <span className="extraction-queue-pill">
+                  +{pendingQueueCount} more queued
+                </span>
+              )}
             </div>
             <span>{pct}%</span>
           </div>
@@ -608,7 +613,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {!showExtractionBanner && completionToast && (
+      {completionToast && (
         <div className="toast-success" role="status">
           <span>✓ {completionToast}</span>
           <button
@@ -631,9 +636,10 @@ export const App: React.FC = () => {
         <main className="workspace-desktop">
           <section className="pane">
             <DropZones
-              busy={showExtractionBanner}
+              extractionQueue={extractionQueue}
               onUploadSingleCase={(files) => void handleUploadSingle(files)}
               onUploadBulkBatch={(files) => void handleUploadBulk(files)}
+              onCancelQueuedJob={(jobId) => void handleCancelQueuedJob(jobId)}
               unassignedReceipts={unassignedReceipts}
               stageACases={stageACases}
               onAssignReceipt={(cid, rid) => void assignReceipt(cid, rid)}

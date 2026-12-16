@@ -39,24 +39,43 @@ class OllamaVisionClient:
 
     def __init__(self, settings: WorkerSettings) -> None:
         self._settings = settings
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self._settings.ollama_timeout_seconds,
+                trust_env=False,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     async def is_healthy(self) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
-                resp = await client.get(f"{self._settings.ollama_host}/api/tags")
-                return resp.status_code == 200
+            resp = await self._get_client().get(
+                f"{self._settings.ollama_host}/api/tags", timeout=3.0
+            )
+            return resp.status_code == 200
         except httpx.HTTPError:
             return False
 
     async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]:
-        """Send one or more in-memory PNG buffers to Ollama /api/chat and parse JSON output."""
+        """Send one or more in-memory PNG/JPEG buffers to Ollama /api/chat and parse JSON."""
         b64_images = [base64.b64encode(buf).decode("ascii") for buf in images_png]
         payload: dict[str, Any] = {
             "model": self._settings.ollama_vision_model,
             "stream": False,
             "format": "json",
             "keep_alive": self._settings.ollama_keep_alive,
-            "options": {"temperature": 0.0},
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": 8192,
+                "num_predict": 1200,
+            },
             "messages": [
                 {
                     "role": "user",
@@ -65,14 +84,11 @@ class OllamaVisionClient:
                 }
             ],
         }
-        async with httpx.AsyncClient(
-            timeout=self._settings.ollama_timeout_seconds, trust_env=False
-        ) as client:
-            resp = await client.post(
-                f"{self._settings.ollama_host}/api/chat",
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            content = data.get("message", {}).get("content", "")
-            return parse_model_json(content)
+        resp = await self._get_client().post(
+            f"{self._settings.ollama_host}/api/chat",
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        content = data.get("message", {}).get("content", "")
+        return parse_model_json(content)

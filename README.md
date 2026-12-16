@@ -19,7 +19,7 @@ See [PLAN.md](./PLAN.md) for the complete field-by-field architecture and phased
 - `browser-extension/` — Chrome/Edge Manifest V3 Side Panel synced live with the Local Hub, with a one-time point-and-click portal mapper and safe multi-page wizard filler (Stage A: 4 pages, Stage B: 7 pages).
 
 ### Runs on the LAN GPU PC (Ryzen 9 7950X + RTX 4080)
-- `inference-worker/` — Stateless RAM-only FastAPI wrapper around Ollama (`Qwen2.5-VL-7B`) for handwriting/printed extraction, red Control Number reading, and receipt parsing.
+- `inference-worker/` — Stateless RAM-only FastAPI wrapper around Ollama (`Qwen3-VL-4B-Instruct`) for handwriting/printed extraction, red Control Number reading, and receipt parsing.
 
 ### Shared Across Both Machines
 - `shared/` — Shared Pydantic schemas (Stage A/B, Receipt, Title, Officer Profile), offline ISO 3779 VIN validator + handwriting repair engine, ownership classifier, and date formatter.

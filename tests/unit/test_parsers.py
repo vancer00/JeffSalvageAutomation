@@ -130,3 +130,24 @@ def test_normalize_us_state() -> None:
     assert normalize_us_state("Michigan") == "MI"
     assert normalize_us_state("FLHSMV State of Florida") == "FL"
     assert normalize_us_state("Certificate of Title") == ""
+
+
+def test_mi_dln_ocr_digit_repair_preserves_owner_split() -> None:
+    """Verify MI [A-Z]\\d{12} OCR digit slips repair in combined/standalone boxes (#45)."""
+    from shared.parsers import repair_mi_dln_token
+
+    assert repair_mi_dln_token("HS36 582 419 204") == "H536582419204"
+    assert repair_mi_dln_token("MI H536-582-419-20O") == "H536582419200"
+    assert repair_mi_dln_token("NOTADLN12345") is None
+
+    combined = split_owner_and_dln("MARCUS ALLEN HENDERSON  HS36 582 419 204")
+    assert combined.owner_name == "MARCUS ALLEN HENDERSON"
+    assert combined.has_dln is True
+    assert combined.dln_state == "MI"
+    assert combined.dln_number == "H536582419204"
+
+    box = parse_dln_box("MIHS36582419204")
+    assert box.has_dln is True
+    assert box.dln_state == "MI"
+    assert box.dln_number == "H536582419204"
+    assert box.state_inferred is False

@@ -149,6 +149,24 @@ _MI_DLN_RE = re.compile(
     r"([A-Z][\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{3})\b"
 )
 
+_MI_DLN_OCR_DIGIT_MAP: dict[str, str] = {
+    "S": "5",
+    "O": "0",
+    "Q": "0",
+    "D": "0",
+    "I": "1",
+    "L": "1",
+    "Z": "2",
+    "B": "8",
+    "G": "6",
+}
+
+# OCR-tolerant Michigan DLN/PID (accepts common digit-as-letter slips in positions 2-13)
+_MI_DLN_FUZZY_RE = re.compile(
+    r"(?i)(?:^|[\s,;/-])(?:(?:MI|MICHIGAN)\s*)?(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)?[:#\s-]*"
+    r"([A-Z][\s-]?[0-9SOQDILZBG]{3}[\s-]?[0-9SOQDILZBG]{3}[\s-]?[0-9SOQDILZBG]{3}[\s-]?[0-9SOQDILZBG]{3})\b"
+)
+
 # Explicit DL/ID label or state prefix + alphanumeric license containing >= 5 digits
 _EXPLICIT_STATE_DLN_RE = re.compile(
     r"(?i)(?:[,;/\-|\s]+|^)(?:(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)\s*[:#-]?\s*)?"
@@ -289,6 +307,29 @@ def _clean_dln_token(token: str) -> str:
     return re.sub(r"[\s-]", "", token).upper()
 
 
+def repair_mi_dln_token(raw_token: str) -> str | None:
+    """Repair common single-char OCR digit slips inside a 13-char Michigan DLN ([A-Z]\\d{12})."""
+    tok = _clean_dln_token(raw_token)
+    if len(tok) == 15 and tok.startswith("MI"):
+        tok = tok[2:]
+    if len(tok) != 13 or not tok[0].isalpha():
+        return None
+    suffix = tok[1:]
+    if suffix.isdigit():
+        return tok
+    if sum(c.isdigit() for c in suffix) < 9:
+        return None
+    fixed_chars: list[str] = []
+    for ch in suffix:
+        if ch.isdigit():
+            fixed_chars.append(ch)
+        elif ch in _MI_DLN_OCR_DIGIT_MAP:
+            fixed_chars.append(_MI_DLN_OCR_DIGIT_MAP[ch])
+        else:
+            return None
+    return f"{tok[0]}{''.join(fixed_chars)}"
+
+
 def _clean_owner_fragment(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
     cleaned = re.sub(r"[\s,;/|:-]+$", "", cleaned)
@@ -307,7 +348,7 @@ def parse_dln_box(raw: str, default_state: str = "MI") -> OwnerDlnSplit:
     if re.fullmatch(r"(?i)(?:NONE|N/?A|NO|NO\s+DLN?)", cleaned):
         return OwnerDlnSplit(raw=raw or "", has_dln=False)
 
-    # Check Michigan 1-letter + 12-digit format first
+    # Check Michigan 1-letter + 12-digit format first (with OCR digit-slip repair)
     mi_match = _MI_DLN_RE.search(cleaned)
     if mi_match:
         return OwnerDlnSplit(
@@ -317,6 +358,28 @@ def parse_dln_box(raw: str, default_state: str = "MI") -> OwnerDlnSplit:
             dln_number=_clean_dln_token(mi_match.group(1)),
             state_inferred="MI" not in cleaned.upper(),
         )
+
+    repaired_whole = repair_mi_dln_token(cleaned)
+    if repaired_whole:
+        return OwnerDlnSplit(
+            raw=raw or "",
+            has_dln=True,
+            dln_state="MI",
+            dln_number=repaired_whole,
+            state_inferred="MI" not in cleaned.upper(),
+        )
+
+    mi_fuzzy = _MI_DLN_FUZZY_RE.search(cleaned)
+    if mi_fuzzy:
+        repaired_fuzzy = repair_mi_dln_token(mi_fuzzy.group(1))
+        if repaired_fuzzy:
+            return OwnerDlnSplit(
+                raw=raw or "",
+                has_dln=True,
+                dln_state="MI",
+                dln_number=repaired_fuzzy,
+                state_inferred="MI" not in cleaned.upper(),
+            )
 
     # Check explicit 2-letter state prefix + license token (must contain digits)
     state_match = re.match(r"(?i)^([A-Z]{2})\s*[-:#]?\s*([A-Z0-9-]{4,18})$", cleaned)
@@ -392,6 +455,22 @@ def split_owner_and_dln(raw: str) -> OwnerDlnSplit:
             dln_number=dln,
             state_inferred=not explicit_mi,
         )
+
+    for fuzzy_match in _MI_DLN_FUZZY_RE.finditer(cleaned):
+        repaired = repair_mi_dln_token(fuzzy_match.group(1))
+        if repaired:
+            before = cleaned[: fuzzy_match.start()]
+            after = cleaned[fuzzy_match.end() :]
+            owner = _clean_owner_fragment(f"{before} {after}")
+            explicit_mi = bool(re.search(r"(?i)\b(?:MI|MICHIGAN)", fuzzy_match.group(0)))
+            return OwnerDlnSplit(
+                raw=raw or "",
+                owner_name=owner,
+                has_dln=True,
+                dln_state="MI",
+                dln_number=repaired,
+                state_inferred=not explicit_mi,
+            )
 
     # 3. Explicitly labeled DL# / ID# / PID# (with optional 2-letter state prefix)
     labeled_match = _LABELED_DLN_RE.search(cleaned)

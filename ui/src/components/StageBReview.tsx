@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import { copyTextToClipboard } from "../api";
 import type {
   DateFormat,
   FieldCropMeta,
@@ -8,7 +7,7 @@ import type {
   OfficerProfile,
   StageBData
 } from "../types";
-import { FieldWithCrop } from "./FieldWithCrop";
+import { CopyButton, FieldWithCrop } from "./FieldWithCrop";
 
 interface StageBReviewProps {
   caseData: InspectionCase;
@@ -46,15 +45,6 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 }) => {
   const b: StageBData = caseData.stage_b!;
   const [tab, setTab] = useState<StageBTab>("B1");
-  const [copiedKey, setCopiedKey] = useState<string>("");
-
-  const handleCopy = async (key: string, text: string) => {
-    const ok = await copyTextToClipboard(text);
-    if (ok) {
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1500);
-    }
-  };
 
   useEffect(() => {
     if (activePortalPage && ["B1", "B2", "B3", "B4", "B5", "B6", "B7"].includes(activePortalPage)) {
@@ -77,6 +67,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         crop={caseData.crops[field]}
         flags={flagsFor(field)}
         onFocusCrop={onFocusCrop}
+        copyValue={preview?.portal || val}
         badge={
           preview ? (
             <span className="date-confirm">
@@ -125,16 +116,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           crop={caseData.crops.control_number}
           flags={flagsFor("control_number")}
           onFocusCrop={onFocusCrop}
-          badge={
-            <button
-              type="button"
-              className={`copy-btn ${copiedKey === "ctrl" ? "copied" : ""}`}
-              disabled={!b.control_number.trim()}
-              onClick={() => void handleCopy("ctrl", b.control_number)}
-            >
-              {copiedKey === "ctrl" ? "✓ Copied" : "Copy"}
-            </button>
-          }
+          copyValue={b.control_number}
         >
           <input
             className="mono"
@@ -152,6 +134,11 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Record Inspection Duration (min)"
               crop={caseData.crops.records_inspection_duration_min}
               onFocusCrop={onFocusCrop}
+              copyValue={
+                b.records_inspection_duration_min !== null
+                  ? String(b.records_inspection_duration_min)
+                  : ""
+              }
             >
               <input
                 type="number"
@@ -171,6 +158,11 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Physical Inspection Duration (min)"
               crop={caseData.crops.physical_inspection_duration_min}
               onFocusCrop={onFocusCrop}
+              copyValue={
+                b.physical_inspection_duration_min !== null
+                  ? String(b.physical_inspection_duration_min)
+                  : ""
+              }
             >
               <input
                 type="number"
@@ -190,6 +182,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Dealer Number (Optional)"
               crop={caseData.crops.dealer_number}
               onFocusCrop={onFocusCrop}
+              copyValue={b.dealer_number}
             >
               <input
                 value={b.dealer_number}
@@ -200,6 +193,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Inspection Fee"
               crop={caseData.crops.inspection_fee}
               onFocusCrop={onFocusCrop}
+              copyValue={b.inspection_fee}
             >
               <input
                 value={b.inspection_fee}
@@ -218,6 +212,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="Inspection Street Address"
             crop={caseData.crops.inspection_street}
             onFocusCrop={onFocusCrop}
+            copyValue={b.inspection_address.street}
           >
             <input
               value={b.inspection_address.street}
@@ -233,6 +228,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="City"
               crop={caseData.crops.inspection_city_zip}
               onFocusCrop={onFocusCrop}
+              copyValue={b.inspection_address.city}
             >
               <input
                 value={b.inspection_address.city}
@@ -243,7 +239,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="State (Default MI)">
+            <FieldWithCrop label="State (Default MI)" copyValue={b.inspection_address.state}>
               <input
                 value={b.inspection_address.state}
                 onChange={(e) =>
@@ -257,7 +253,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="ZIP Code">
+            <FieldWithCrop label="ZIP Code" copyValue={b.inspection_address.zip_code}>
               <input
                 value={b.inspection_address.zip_code}
                 onChange={(e) =>
@@ -269,7 +265,10 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             </FieldWithCrop>
           </div>
           <div className="row-3">
-            <FieldWithCrop label="Unit Type (Optional)">
+            <FieldWithCrop
+              label="Unit Type (Optional)"
+              copyValue={b.inspection_address.unit_type}
+            >
               <input
                 value={b.inspection_address.unit_type}
                 onChange={(e) =>
@@ -279,7 +278,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="Unit # (Optional)">
+            <FieldWithCrop label="Unit # (Optional)" copyValue={b.inspection_address.unit_number}>
               <input
                 value={b.inspection_address.unit_number}
                 onChange={(e) =>
@@ -289,7 +288,10 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="Address Line 2 (Optional)">
+            <FieldWithCrop
+              label="Address Line 2 (Optional)"
+              copyValue={b.inspection_address.address_line_2}
+            >
               <input
                 value={b.inspection_address.address_line_2}
                 onChange={(e) =>
@@ -314,21 +316,39 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             onFocusCrop={onFocusCrop}
           >
             <div className="row-3">
-              <input
-                placeholder="First Name"
-                value={b.applicant_first_name}
-                onChange={(e) => onPatchStageB({ applicant_first_name: e.target.value })}
-              />
-              <input
-                placeholder="Middle (Optional)"
-                value={b.applicant_middle_name}
-                onChange={(e) => onPatchStageB({ applicant_middle_name: e.target.value })}
-              />
-              <input
-                placeholder="Last Name"
-                value={b.applicant_last_name}
-                onChange={(e) => onPatchStageB({ applicant_last_name: e.target.value })}
-              />
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">First</span>
+                  <CopyButton value={b.applicant_first_name} />
+                </div>
+                <input
+                  placeholder="First Name"
+                  value={b.applicant_first_name}
+                  onChange={(e) => onPatchStageB({ applicant_first_name: e.target.value })}
+                />
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">Middle</span>
+                  <CopyButton value={b.applicant_middle_name} />
+                </div>
+                <input
+                  placeholder="Middle (Optional)"
+                  value={b.applicant_middle_name}
+                  onChange={(e) => onPatchStageB({ applicant_middle_name: e.target.value })}
+                />
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">Last</span>
+                  <CopyButton value={b.applicant_last_name} />
+                </div>
+                <input
+                  placeholder="Last Name"
+                  value={b.applicant_last_name}
+                  onChange={(e) => onPatchStageB({ applicant_last_name: e.target.value })}
+                />
+              </div>
             </div>
           </FieldWithCrop>
 
@@ -336,28 +356,46 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="Applicant Driver's License / PID"
             crop={caseData.crops.dln_number}
             onFocusCrop={onFocusCrop}
+            copyValue={b.has_dln ? b.dln_number : ""}
           >
             <div className="row-3">
-              <select
-                value={b.has_dln ? "yes" : "no"}
-                onChange={(e) => onPatchStageB({ has_dln: e.target.value === "yes" })}
-              >
-                <option value="yes">Has DLN: Yes</option>
-                <option value="no">Has DLN: No</option>
-              </select>
-              <input
-                placeholder="State (MI)"
-                disabled={!b.has_dln}
-                value={b.dln_state}
-                onChange={(e) => onPatchStageB({ dln_state: e.target.value.toUpperCase() })}
-              />
-              <input
-                className="mono"
-                placeholder="DLN / PID #"
-                disabled={!b.has_dln}
-                value={b.dln_number}
-                onChange={(e) => onPatchStageB({ dln_number: e.target.value.toUpperCase() })}
-              />
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">Status</span>
+                </div>
+                <select
+                  value={b.has_dln ? "yes" : "no"}
+                  onChange={(e) => onPatchStageB({ has_dln: e.target.value === "yes" })}
+                >
+                  <option value="yes">Has DLN: Yes</option>
+                  <option value="no">Has DLN: No</option>
+                </select>
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">State</span>
+                  <CopyButton value={b.has_dln ? b.dln_state : ""} />
+                </div>
+                <input
+                  placeholder="State (MI)"
+                  disabled={!b.has_dln}
+                  value={b.dln_state}
+                  onChange={(e) => onPatchStageB({ dln_state: e.target.value.toUpperCase() })}
+                />
+              </div>
+              <div className="split-field-col">
+                <div className="split-field-head">
+                  <span className="muted">DLN / PID #</span>
+                  <CopyButton value={b.has_dln ? b.dln_number : ""} />
+                </div>
+                <input
+                  className="mono"
+                  placeholder="DLN / PID #"
+                  disabled={!b.has_dln}
+                  value={b.dln_number}
+                  onChange={(e) => onPatchStageB({ dln_number: e.target.value.toUpperCase() })}
+                />
+              </div>
             </div>
           </FieldWithCrop>
         </div>
@@ -371,18 +409,11 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             flags={flagsFor("public_vin")}
             onApplySuggestion={(sug) => onPatchStageB({ public_vin: sug })}
             onFocusCrop={onFocusCrop}
+            copyValue={b.public_vin}
             badge={
               <span className="muted">
                 Paper &quot;Missing&quot; box:{" "}
-                <strong>{b.public_vin_plate_missing_checked ? "CHECKED" : "Unchecked"}</strong>{" "}
-                <button
-                  type="button"
-                  className={`copy-btn ${copiedKey === "pub_vin" ? "copied" : ""}`}
-                  disabled={!b.public_vin.trim()}
-                  onClick={() => void handleCopy("pub_vin", b.public_vin)}
-                >
-                  {copiedKey === "pub_vin" ? "✓ Copied" : "Copy"}
-                </button>
+                <strong>{b.public_vin_plate_missing_checked ? "CHECKED" : "Unchecked"}</strong>
               </span>
             }
           >
@@ -410,18 +441,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Reason Given for Missing VIN Plate"
               crop={caseData.crops.missing_vin_plate_reason}
               onFocusCrop={onFocusCrop}
-              badge={
-                <button
-                  type="button"
-                  className={`copy-btn ${copiedKey === "missing_vin_reason" ? "copied" : ""}`}
-                  disabled={!b.missing_vin_plate_reason.trim()}
-                  onClick={() =>
-                    void handleCopy("missing_vin_reason", b.missing_vin_plate_reason)
-                  }
-                >
-                  {copiedKey === "missing_vin_reason" ? "✓ Copied" : "Copy"}
-                </button>
-              }
+              copyValue={b.missing_vin_plate_reason}
             >
               <input
                 value={b.missing_vin_plate_reason}
@@ -435,6 +455,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Engine Number"
               crop={caseData.crops.engine_number}
               onFocusCrop={onFocusCrop}
+              copyValue={b.engine_number}
             >
               <input
                 className="mono"
@@ -446,6 +467,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Unibody / Secondary VIN (Optional)"
               crop={caseData.crops.unibody_secondary_vin}
               onFocusCrop={onFocusCrop}
+              copyValue={b.unibody_secondary_vin}
             >
               <input
                 className="mono"
@@ -462,6 +484,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Frame / Secondary VIN"
               crop={caseData.crops.frame_secondary_vin}
               onFocusCrop={onFocusCrop}
+              copyValue={b.frame_secondary_vin}
             >
               <input
                 className="mono"
@@ -475,6 +498,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
               label="Transmission Number"
               crop={caseData.crops.transmission_number}
               onFocusCrop={onFocusCrop}
+              copyValue={b.transmission_number}
             >
               <input
                 className="mono"
@@ -490,6 +514,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="VIN from Federal Certificate Label"
             crop={caseData.crops.federal_cert_label_vin}
             onFocusCrop={onFocusCrop}
+            copyValue={b.federal_cert_label_vin}
           >
             <input
               className="mono"
@@ -530,6 +555,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                     label={item.label}
                     crop={caseData.crops[`part_${item.key}`]}
                     onFocusCrop={onFocusCrop}
+                    copyValue={item.observed_number}
                   >
                     <input
                       className="mono"
@@ -551,16 +577,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="Free-Form Comments"
             crop={caseData.crops.comments}
             onFocusCrop={onFocusCrop}
-            badge={
-              <button
-                type="button"
-                className={`copy-btn ${copiedKey === "comments" ? "copied" : ""}`}
-                disabled={!b.comments.trim()}
-                onClick={() => void handleCopy("comments", b.comments)}
-              >
-                {copiedKey === "comments" ? "✓ Copied" : "Copy"}
-              </button>
-            }
+            copyValue={b.comments}
           >
             <textarea
               rows={3}
@@ -577,12 +594,31 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             label="Officer's Badge Number (Static Profile Default)"
             crop={caseData.crops.officer_badge_number}
             onFocusCrop={onFocusCrop}
+            copyValue={b.officer_badge_number || profile.badge_number}
           >
             <input
               value={b.officer_badge_number || profile.badge_number}
               onChange={(e) => onPatchStageB({ officer_badge_number: e.target.value })}
             />
           </FieldWithCrop>
+
+          <FieldWithCrop
+            label="SVI Number (Static Profile / Case)"
+            copyValue={b.svi_number || profile.svi_number}
+          >
+            <input
+              value={b.svi_number || profile.svi_number}
+              onChange={(e) => onPatchStageB({ svi_number: e.target.value })}
+            />
+          </FieldWithCrop>
+
+          <div className="card card-alt">
+            <div className="split-field-head">
+              <span className="muted">Officer Telephone # (Static Profile)</span>
+              <CopyButton value={profile.telephone_number} />
+            </div>
+            <strong>{profile.telephone_number || "(Set in Officer Profile)"}</strong>
+          </div>
         </div>
       )}
     </div>

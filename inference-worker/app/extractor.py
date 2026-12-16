@@ -92,36 +92,41 @@ class PageExtractor:
         kind_hint: DocumentKind | None = None,
     ) -> dict[str, Any]:
         """Classify (if needed), extract structured fields, and run Pass-2 zoom re-reads."""
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        full_png = image_to_png_bytes(image)
+        cached_image: Image.Image | None = None
+
+        def _get_image() -> Image.Image:
+            nonlocal cached_image
+            if cached_image is None:
+                cached_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            return cached_image
 
         if kind_hint and kind_hint != "Unknown":
             kind: DocumentKind = kind_hint
             classification = {"kind": kind, "form_revision": "", "confidence": 1.0}
         else:
-            classification = await self.classify_page(full_png)
+            classification = await self.classify_page(image_bytes)
             kind = classification["kind"]
 
         pass2_fields: list[str] = []
 
         if kind == "TR-13A_P1":
-            raw = await self._vision.generate_json(prompts.TR13A_P1_PROMPT, [full_png])
-            fields = await self._postprocess_tr13a_p1(image, raw, pass2_fields)
+            raw = await self._vision.generate_json(prompts.TR13A_P1_PROMPT, [image_bytes])
+            fields = await self._postprocess_tr13a_p1(_get_image(), raw, pass2_fields)
         elif kind == "TR-13A_P2":
-            raw = await self._vision.generate_json(prompts.TR13A_P2_PROMPT, [full_png])
+            raw = await self._vision.generate_json(prompts.TR13A_P2_PROMPT, [image_bytes])
             fields = {"major_parts": raw.get("major_parts") or []}
         elif kind == "TR-13A_P3":
-            raw = await self._vision.generate_json(prompts.TR13A_P3_PROMPT, [full_png])
-            fields = await self._postprocess_tr13a_p3(image, raw, pass2_fields)
+            raw = await self._vision.generate_json(prompts.TR13A_P3_PROMPT, [image_bytes])
+            fields = await self._postprocess_tr13a_p3(_get_image(), raw, pass2_fields)
         elif kind == "TR-13B":
-            raw = await self._vision.generate_json(prompts.TR13B_PROMPT, [full_png])
-            fields = await self._postprocess_tr13b(image, raw, pass2_fields)
+            raw = await self._vision.generate_json(prompts.TR13B_PROMPT, [image_bytes])
+            fields = await self._postprocess_tr13b(_get_image(), raw, pass2_fields)
         elif kind == "Receipt":
-            raw = await self._vision.generate_json(prompts.RECEIPT_PROMPT, [full_png])
+            raw = await self._vision.generate_json(prompts.RECEIPT_PROMPT, [image_bytes])
             fields = self._postprocess_receipt(raw)
         elif kind == "Vehicle_Title":
-            raw = await self._vision.generate_json(prompts.VEHICLE_TITLE_PROMPT, [full_png])
-            fields = await self._postprocess_title(image, raw, pass2_fields)
+            raw = await self._vision.generate_json(prompts.VEHICLE_TITLE_PROMPT, [image_bytes])
+            fields = await self._postprocess_title(_get_image(), raw, pass2_fields)
         else:
             fields = {}
 
@@ -403,16 +408,19 @@ class PageExtractor:
         # Inverted Public VIN plate checkbox
         missing_checked = bool(raw.get("public_vin_plate_missing_checked", False))
 
-        raw_parts = raw.get("parts_labeling") or {}
-        parts_items = [
-            {
-                "key": k,
-                "label": k.replace("_", " ").title(),
-                "observed_number": str(v or "").strip(),
-            }
-            for k, v in raw_parts.items()
+        raw_parts = raw.get("parts_labeling")
+        parts_items = (
+            [
+                {
+                    "key": k,
+                    "label": k.replace("_", " ").title(),
+                    "observed_number": str(v or "").strip(),
+                }
+                for k, v in raw_parts.items()
+            ]
             if isinstance(raw_parts, dict)
-        ]
+            else []
+        )
 
         return {
             "control_number": ctrl,

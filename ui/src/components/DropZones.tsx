@@ -1,19 +1,21 @@
 import React, { useRef, useState } from "react";
-import type { InspectionCase, UnassignedReceipt } from "../types";
+import type { InspectionCase, QueuedExtractionJob, UnassignedReceipt } from "../types";
 
 interface DropZonesProps {
-  busy: boolean;
+  extractionQueue: QueuedExtractionJob[];
   onUploadSingleCase: (files: File[]) => void;
   onUploadBulkBatch: (files: File[]) => void;
+  onCancelQueuedJob: (jobId: string) => void;
   unassignedReceipts: UnassignedReceipt[];
   stageACases: InspectionCase[];
   onAssignReceipt: (caseId: string, receiptId: string) => void;
 }
 
 export const DropZones: React.FC<DropZonesProps> = ({
-  busy,
+  extractionQueue,
   onUploadSingleCase,
   onUploadBulkBatch,
+  onCancelQueuedJob,
   unassignedReceipts,
   stageACases,
   onAssignReceipt
@@ -27,7 +29,7 @@ export const DropZones: React.FC<DropZonesProps> = ({
     e.preventDefault();
     setDragTarget(null);
     const files = Array.from(e.dataTransfer.files);
-    if (!files.length || busy) return;
+    if (!files.length) return;
     if (target === "single") onUploadSingleCase(files);
     else onUploadBulkBatch(files);
   };
@@ -36,8 +38,8 @@ export const DropZones: React.FC<DropZonesProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="dropzone-grid">
         <div
-          className={`dropzone ${dragTarget === "single" ? "drag-over" : ""} ${busy ? "disabled-busy" : ""}`}
-          onClick={() => !busy && singleRef.current?.click()}
+          className={`dropzone ${dragTarget === "single" ? "drag-over" : ""}`}
+          onClick={() => singleRef.current?.click()}
           onDragOver={(e) => {
             e.preventDefault();
             setDragTarget("single");
@@ -46,7 +48,11 @@ export const DropZones: React.FC<DropZonesProps> = ({
           onDrop={(e) => handleDrop("single", e)}
         >
           <div className="dropzone-title">+ New Vehicle Case</div>
-          <div className="dropzone-sub">Drop 1 vehicle&apos;s PDFs together</div>
+          <div className="dropzone-sub">
+            {extractionQueue.length > 0
+              ? "Drop anytime to queue next vehicle"
+              : "Drop 1 vehicle's PDFs together"}
+          </div>
           <input
             ref={singleRef}
             type="file"
@@ -62,8 +68,8 @@ export const DropZones: React.FC<DropZonesProps> = ({
         </div>
 
         <div
-          className={`dropzone ${dragTarget === "bulk" ? "drag-over" : ""} ${busy ? "disabled-busy" : ""}`}
-          onClick={() => !busy && bulkRef.current?.click()}
+          className={`dropzone ${dragTarget === "bulk" ? "drag-over" : ""}`}
+          onClick={() => bulkRef.current?.click()}
           onDragOver={(e) => {
             e.preventDefault();
             setDragTarget("bulk");
@@ -72,7 +78,9 @@ export const DropZones: React.FC<DropZonesProps> = ({
           onDrop={(e) => handleDrop("bulk", e)}
         >
           <div className="dropzone-title">Bulk Batch Drop</div>
-          <div className="dropzone-sub">Auto-group nightly pile</div>
+          <div className="dropzone-sub">
+            {extractionQueue.length > 0 ? "Queue another pile" : "Auto-group nightly pile"}
+          </div>
           <input
             ref={bulkRef}
             type="file"
@@ -88,22 +96,62 @@ export const DropZones: React.FC<DropZonesProps> = ({
         </div>
       </div>
 
-      {busy && (
-        <div
-          style={{
-            background: "var(--extraction-bg)",
-            color: "#ffffff",
-            borderRadius: 6,
-            padding: "8px 10px",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            fontWeight: 600,
-            fontSize: 12
-          }}
-        >
-          <span className="spinner" />
-          <span>Processing PDFs on server — please wait...</span>
+      {extractionQueue.length > 0 && (
+        <div className="extraction-queue-card" role="status" aria-live="polite">
+          <div className="extraction-queue-header">
+            <span>Extraction Queue ({extractionQueue.length})</span>
+            <span className="muted">You can drop more vehicles anytime</span>
+          </div>
+          {extractionQueue.map((job, idx) => {
+            const isActive = job.status === "extracting";
+            const summary =
+              job.filenames.length <= 2
+                ? job.filenames.join(", ")
+                : `${job.filenames.slice(0, 2).join(", ")} +${job.filenames.length - 2} more`;
+            return (
+              <div
+                key={job.job_id}
+                className={`extraction-job-row ${isActive ? "active" : ""}`}
+              >
+                <div className="extraction-job-top">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    {isActive ? (
+                      <span className="spinner spinner-dark" />
+                    ) : (
+                      <span className="pill pill-stage-a">Queued #{idx}</span>
+                    )}
+                    <strong style={{ fontSize: 11.5 }}>
+                      {isActive
+                        ? job.mode === "batch"
+                          ? "Extracting Batch"
+                          : "Extracting Case"
+                        : job.mode === "batch"
+                          ? "Pending Batch"
+                          : "Pending Case"}
+                    </strong>
+                  </div>
+                  {isActive ? (
+                    <span className="pill pill-ready">
+                      {Math.max(5, Math.min(100, Math.round((job.progress || 0.05) * 100)))}%
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="danger"
+                      style={{ fontSize: 10, padding: "1px 6px" }}
+                      onClick={() => onCancelQueuedJob(job.job_id)}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div className="extraction-job-files" title={job.filenames.join(", ")}>
+                  {summary} ({job.file_count} file{job.file_count === 1 ? "" : "s"})
+                </div>
+                {isActive && <div className="muted">{job.step}</div>}
+              </div>
+            );
+          })}
         </div>
       )}
 

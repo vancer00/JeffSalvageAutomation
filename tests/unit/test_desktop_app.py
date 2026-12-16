@@ -173,3 +173,34 @@ def test_unblock_windows_zone_identifiers_strips_mark_of_the_web(tmp_path: Path)
     finally:
         if added:
             sys.path.remove(desktop_str)
+
+
+def test_desktop_window_js_api_exposes_direct_controls_without_http() -> None:
+    """Verify pywebview js_api exposes non-blocking chrome controls (#43)."""
+    tray_mod = _load_tray_module()
+    ctrl = tray_mod.DesktopLifecycleController(
+        purge_callback=lambda: 0,
+        shutdown_server_callback=lambda: None,
+    )
+    win = FakeWindow()
+    ctrl.attach_window(win)
+    js_api = tray_mod.DesktopWindowJsApi(ctrl)
+
+    public_names = {name for name in dir(js_api) if not name.startswith("_")}
+    assert public_names == {
+        "close",
+        "get_state",
+        "minimize",
+        "start_drag",
+        "start_resize",
+        "toggle_maximize",
+    }
+
+    assert js_api.get_state() == {"desktop_controls": True, "maximized": False}
+    assert js_api.minimize() is True
+    assert win.minimized is True
+    assert js_api.toggle_maximize() == {"ok": True, "maximized": True}
+    assert win.maximized is True
+    assert js_api.start_resize("invalid-edge") is False
+    assert js_api.close() is True
+    assert win.hidden is True

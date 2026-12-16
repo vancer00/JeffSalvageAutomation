@@ -23,7 +23,6 @@ IMPORTANT:
 - "Owner's name and driver's license number or ID number" share ONE box. Copy the exact combined string into "owner_name_and_dln_raw", AND also separate them into "owner_name" and "dln_raw" if visible.
 - Older TR-13A revisions include a printed Owner Phone Number box; Rev. 08/26 does NOT. Extract "owner_phone" if printed, handwritten in a box, or written in the margin; otherwise "".
 - If a 2-letter US state code is written next to "Current title number:", put it in "title_state"; otherwise "".
-- If this is an OLDER TR-13A revision (not Rev. 08/26), include normalized [x1, y1, x2, y2] (0.0 to 1.0) "bboxes" for key fields ("owner_name_and_dln", "title_number", "owner_street", "owner_city", "owner_state", "owner_zip", "vin", "year", "make", "model", "dealer_number"). IMPORTANT: each bbox MUST cover BOTH the printed field label AND the handwritten/typed VALUE sitting below it (not just the label text).
 - Do NOT guess missing fields; leave them empty string "".
 Return ONLY valid JSON:
 {
@@ -47,8 +46,7 @@ Return ONLY valid JSON:
   "dealer_number": "",
   "failed_previous_inspection": true | false | null,
   "failed_previous_inspection_date": "",
-  "repairs_explanation": "",
-  "bboxes": {}
+  "repairs_explanation": ""
 }"""
 
 TR13A_P2_PROMPT = """Extract all filled rows from the Michigan TR-13A Page 2 (Part 3 Major Component Parts) table.
@@ -91,8 +89,8 @@ CRITICAL DETAILS:
 1. "control_number" is the RED number printed in the top-right corner (e.g. 540888).
 2. "public_vin_plate_missing_checked": true ONLY if the box next to "(IF PUBLIC VIN PLATE IS MISSING, [ ] CHECK HERE)" is explicitly checked/marked; false if empty/unchecked.
 3. "requires_parts_labeling": true if PARTS LABELING "Yes" is checked, false if "No" is checked or blank.
-4. When PARTS LABELING is checked Yes, extract all 14 component lines under "Record Number" using the exact keys below.
-5. Copy handwritten dates verbatim (e.g. "12/10/26"); do NOT swap month/day.
+4. ONLY populate "parts_labeling" (with keys left_front_fender, right_front_fender, left_front_door, right_front_door, left_rear_door, right_rear_door, trunk_floor_pan, left_rear_quarter, right_rear_quarter, front_bumper, rear_bumper, hood, deck_lid_tailgate, pickup_cargo_box) if "requires_parts_labeling" is true; if false return "parts_labeling": {}.
+5. Copy handwritten dates verbatim (e.g. "MM/DD/YY"); do NOT swap month/day.
 Return ONLY valid JSON:
 {
   "control_number": "",
@@ -113,22 +111,7 @@ Return ONLY valid JSON:
   "transmission_number": "",
   "lein_ncic_check_date": "",
   "requires_parts_labeling": false,
-  "parts_labeling": {
-    "left_front_fender": "",
-    "right_front_fender": "",
-    "left_front_door": "",
-    "right_front_door": "",
-    "left_rear_door": "",
-    "right_rear_door": "",
-    "trunk_floor_pan": "",
-    "left_rear_quarter": "",
-    "right_rear_quarter": "",
-    "front_bumper": "",
-    "rear_bumper": "",
-    "hood": "",
-    "deck_lid_tailgate": "",
-    "pickup_cargo_box": ""
-  },
+  "parts_labeling": {},
   "comments": "",
   "records_inspection_date": "",
   "records_inspection_duration_min": null,
@@ -161,7 +144,7 @@ CRITICAL RULES FOR "title_state":
 - Read "title_state" ONLY from the issuing government authority header/seal at the TOP of the title (e.g., "STATE OF NEW JERSEY", "NEW JERSEY MOTOR VEHICLE COMMISSION" -> "NJ"; "STATE OF MICHIGAN" -> "MI"; "STATE OF FLORIDA" -> "FL").
 - NEVER use the Owner address, Buyer/Dealer reassignment address, Insurance/Auction company address, Lienholder address, or any "Previous Title State" / "Prior State" field.
 - Copy the exact top issuing authority header text verbatim into "issuing_authority_header".
-- Also check if a Police Complaint Number is handwritten (often in Sharpie/marker) anywhere in the margins or blank areas of the title; if so put it in "police_complaint_number" (otherwise "").
+- Carefully inspect ALL blank margins and top/side areas outside the printed boxes for any standalone handwritten number (often in dark marker/Sharpie, e.g. "24-90112" or "25-12345"); put it in "police_complaint_number" (otherwise "").
 - For "bboxes", return normalized [x1, y1, x2, y2] coordinates (0.0 to 1.0) covering BOTH the printed label AND the actual VALUE where you found the issuing state header/name ("title_state"), the VIN ("vin"), the title number ("title_number"), and "police_complaint_number" (if present).
 Return ONLY valid JSON:
 {

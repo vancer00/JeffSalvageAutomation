@@ -1,6 +1,41 @@
-import React, { useState } from "react";
-import { assetUrl } from "../api";
+import React, { useEffect, useRef, useState } from "react";
+import { assetUrl, copyTextToClipboard } from "../api";
 import type { FieldCropMeta, ValidationFlag } from "../types";
+
+interface CopyButtonProps {
+  value: string;
+  title?: string;
+}
+
+export const CopyButton: React.FC<CopyButtonProps> = ({ value, title }) => {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  return (
+    <button
+      type="button"
+      title={title || "Copy to clipboard"}
+      className={`copy-btn ${copied ? "copied" : ""}`}
+      disabled={!value.trim()}
+      onClick={() => {
+        void copyTextToClipboard(value).then((ok) => {
+          if (!ok) return;
+          setCopied(true);
+          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+        });
+      }}
+    >
+      {copied ? "✓ Copied" : "Copy"}
+    </button>
+  );
+};
 
 interface FieldWithCropProps {
   label: string;
@@ -9,6 +44,7 @@ interface FieldWithCropProps {
   onApplySuggestion?: (value: string) => void;
   onFocusCrop?: (crop: FieldCropMeta, label: string) => void;
   badge?: React.ReactNode;
+  copyValue?: string;
   children: React.ReactNode;
 }
 
@@ -19,6 +55,7 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
   onApplySuggestion,
   onFocusCrop,
   badge,
+  copyValue,
   children
 }) => {
   const [useEnhanced, setUseEnhanced] = useState(Boolean(crop?.enhanced_crop_url));
@@ -50,7 +87,12 @@ export const FieldWithCrop: React.FC<FieldWithCropProps> = ({
     >
       <div className="field-label-row">
         <span>{label}</span>
-        {badge}
+        {(badge || copyValue !== undefined) && (
+          <div className="field-label-actions">
+            {badge}
+            {copyValue !== undefined && <CopyButton value={copyValue} />}
+          </div>
+        )}
       </div>
 
       {children}
