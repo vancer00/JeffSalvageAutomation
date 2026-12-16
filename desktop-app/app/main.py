@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import os
 import sys
 import threading
 import time
@@ -24,6 +25,49 @@ SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
 HUB_HOST = "127.0.0.1"
 HUB_PORT = 47821
 HUB_URL = f"http://{HUB_HOST}:{HUB_PORT}"
+
+
+def unblock_windows_zone_identifiers(root_dir: Path | None = None) -> int:
+    """Strip Windows Mark-of-the-Web (Zone.Identifier) from bundled DLLs before .NET loads.
+
+    When a --onedir release zip is downloaded from GitHub and extracted with Windows Explorer,
+    Windows stamps Zone.Identifier (Internet Zone) onto extracted DLLs. .NET Framework blocks
+    loading Python.Runtime.dll / WebView2 assemblies until that alternate data stream is removed.
+    """
+    if sys.platform != "win32":
+        return 0
+    targets: list[Path] = []
+    if root_dir is not None:
+        targets.append(root_dir)
+    else:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            targets.append(Path(meipass))
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            if exe_dir not in targets:
+                targets.append(exe_dir)
+
+    removed = 0
+    seen: set[Path] = set()
+    for base in targets:
+        if not base.exists():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for fname in filenames:
+                if not fname.lower().endswith((".dll", ".pyd", ".exe")):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath in seen:
+                    continue
+                seen.add(fpath)
+                ads_path = f"{fpath}:Zone.Identifier"
+                try:
+                    os.remove(ads_path)
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
 
 
 def _load_local_hub_factory() -> Any:
@@ -87,6 +131,7 @@ def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
 
 
 def main() -> int:
+    unblock_windows_zone_identifiers()
     is_primary, _mutex_handle = acquire_single_instance_lock()
     if not is_primary:
         signal_existing_instance_to_focus()

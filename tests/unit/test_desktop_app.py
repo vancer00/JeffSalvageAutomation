@@ -136,6 +136,40 @@ def test_desktop_main_loads_as_toplevel_script_like_pyinstaller() -> None:
         spec.loader.exec_module(mod)
         assert callable(mod.main)
         assert callable(mod.DesktopLifecycleController)
+        assert callable(mod.unblock_windows_zone_identifiers)
+    finally:
+        if added:
+            sys.path.remove(desktop_str)
+
+
+def test_unblock_windows_zone_identifiers_strips_mark_of_the_web(tmp_path: Path) -> None:
+    """Verify bundled DLLs downloaded via browser zip have :Zone.Identifier stripped cleanly."""
+    if sys.platform != "win32":
+        return
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_unblock_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        dll_path = tmp_path / "Python.Runtime.dll"
+        dll_path.write_bytes(b"MZ")
+        ads = f"{dll_path}:Zone.Identifier"
+        with open(ads, "w", encoding="ascii") as fh:
+            fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+
+        count = mod.unblock_windows_zone_identifiers(tmp_path)
+        assert count == 1
+        assert not Path(ads).exists()
+        assert mod.unblock_windows_zone_identifiers(tmp_path) == 0
     finally:
         if added:
             sys.path.remove(desktop_str)
