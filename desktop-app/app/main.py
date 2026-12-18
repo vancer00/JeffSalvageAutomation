@@ -160,15 +160,35 @@ def main() -> int:
     )
     hub_app.state.on_focus_window = controller.show_window
     hub_app.state.window_controller = controller
+    hub_app.state.on_update_exit = controller.exit_for_update
+    updater = hub_app.state.updater
 
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
     wait_for_hub_ready()
 
+    def _tray_check_updates(_icon: Any, _item: Any) -> None:
+        def _worker() -> None:
+            try:
+                with httpx.Client(trust_env=False, timeout=5.0) as client:
+                    client.post(f"{HUB_URL}/api/updates/check")
+            except httpx.HTTPError:
+                pass
+            controller.show_window()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _tray_update_label(_item: Any) -> str:
+        st = updater.status
+        if st.state == "available" and st.latest_version:
+            return f"Update Available (v{st.latest_version})..."
+        return "Check for Updates"
+
     tray_menu = pystray.Menu(
         pystray.MenuItem(
             "Open JeffAutomation", lambda _icon, _item: controller.show_window(), default=True
         ),
+        pystray.MenuItem(_tray_update_label, _tray_check_updates),
         pystray.MenuItem(
             "End Shift & Quit (Wipe Local Files)",
             lambda _icon, _item: controller.end_shift_and_quit(),

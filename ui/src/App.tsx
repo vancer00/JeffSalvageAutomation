@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ackUpdateNotice,
+  applyUpdate,
   assignReceipt,
   cancelQueuedExtraction,
+  checkForUpdates,
   closeDesktopWindow,
   connectHubWebSocket,
   detectUiMode,
@@ -38,8 +41,32 @@ import type {
   PortalMappings,
   QueuedExtractionJob,
   ReceiptReconciliation,
-  UnassignedReceipt
+  UnassignedReceipt,
+  UpdateStatus
 } from "./types";
+
+const EXT_RELOAD_GUARD_KEY = "jeff_ext_reload_attempted_version";
+
+function parseSemverTuple(raw: string | undefined): [number, number, number] | null {
+  const m = (raw || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/i);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function isNewerSemver(candidate: string | undefined, current: string | undefined): boolean {
+  const a = parseSemverTuple(candidate);
+  const b = parseSemverTuple(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return "";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 // Centralized app title so renaming later is a one-line change (#31)
 const APP_TITLE = "JeffAutomation";
@@ -110,6 +137,11 @@ export const App: React.FC = () => {
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const [focusTarget, setFocusTarget] = useState<CropFocusTarget | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [extReloadDismissed, setExtReloadDismissed] = useState(false);
+  const noticeHandledRef = useRef<string>("");
   const [forceMappingMode, setForceMappingMode] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
@@ -121,7 +153,27 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setCompletionToast(""), 4500);
   };
 
+  const applyUpdateStatus = (next: UpdateStatus | undefined) => {
+    if (!next) return;
+    setUpdateStatus(next);
+    if (next.current_version) setAppVersion(next.current_version);
+    const noticeKey = `${next.just_updated_from}|${next.last_error}|${next.current_version}`;
+    if (mode === "desktop" && noticeKey !== "||" && noticeHandledRef.current !== noticeKey) {
+      if (next.just_updated_from) {
+        noticeHandledRef.current = noticeKey;
+        showToast(`Updated from v${next.just_updated_from} to v${next.current_version}!`);
+        void ackUpdateNotice().catch(() => {});
+      } else if (next.last_error) {
+        noticeHandledRef.current = noticeKey;
+        setErrorBanner(next.last_error);
+        void ackUpdateNotice().catch(() => {});
+      }
+    }
+  };
+
   const applySnapshot = (snap: HubStateSnapshot) => {
+    if (snap.app_version) setAppVersion(snap.app_version);
+    if (snap.update_status) applyUpdateStatus(snap.update_status);
     setCases(snap.cases ?? []);
     setActiveCaseId(snap.active_case_id ?? snap.cases?.[0]?.case_id ?? null);
     setUnassignedReceipts(snap.unassigned_receipts ?? []);
@@ -184,6 +236,8 @@ export const App: React.FC = () => {
           setUnassignedReceipts((p.unassigned_receipts as UnassignedReceipt[]) ?? []);
         } else if (event.type === "gpu_status_changed") {
           setGpuStatus(p.gpu_status as GpuStatus);
+        } else if (event.type === "update_status_changed" && p.update_status) {
+          applyUpdateStatus(p.update_status as UpdateStatus);
         } else if (event.type === "profile_updated" && p.officer_profile) {
           setProfile(p.officer_profile as OfficerProfile);
         } else if (event.type === "hub_config_updated" && p.hub_config) {
@@ -290,6 +344,28 @@ export const App: React.FC = () => {
     await purgeSession();
   };
 
+  const handleApplyUpdate = async () => {
+    setErrorBanner("");
+    try {
+      const res = await applyUpdate();
+      setUpdateStatus(res);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to start update");
+      void checkForUpdates().then(setUpdateStatus).catch(() => {});
+    }
+  };
+
+  const handleReloadExtension = () => {
+    try {
+      if (appVersion) {
+        window.sessionStorage.setItem(EXT_RELOAD_GUARD_KEY, appVersion);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    window.chrome?.runtime?.reload?.();
+  };
+
   const handleFocusCrop =
     mode === "desktop"
       ? (crop: FieldCropMeta, label: string) => {
@@ -327,6 +403,30 @@ export const App: React.FC = () => {
       : gpuStatus === "waking"
         ? "Waking Server..."
         : "Server Disconnected";
+
+  const isUpdating =
+    updateStatus?.state === "downloading" ||
+    updateStatus?.state === "verifying" ||
+    updateStatus?.state === "applying";
+  const updateAvailable = updateStatus?.state === "available" && Boolean(updateStatus.latest_version);
+  const updatePct = Math.max(4, Math.min(100, Math.round((updateStatus?.progress || 0) * 100)));
+
+  const extManifestVersion =
+    mode === "sidepanel" ? window.chrome?.runtime?.getManifest?.()?.version : undefined;
+  const extReloadLoopBlocked = (() => {
+    if (!appVersion) return false;
+    try {
+      return window.sessionStorage.getItem(EXT_RELOAD_GUARD_KEY) === appVersion;
+    } catch {
+      return false;
+    }
+  })();
+  const showExtensionReloadBanner =
+    mode === "sidepanel" &&
+    !extReloadDismissed &&
+    !extReloadLoopBlocked &&
+    Boolean(window.chrome?.runtime?.reload) &&
+    isNewerSemver(appVersion, extManifestVersion);
 
   const activeQueueJob = extractionQueue.find((j) => j.status === "extracting") ?? extractionQueue[0] ?? null;
   const pendingQueueCount = extractionQueue.filter((j) => j.status === "queued").length;
@@ -532,6 +632,19 @@ export const App: React.FC = () => {
               {wsConnected ? "Hub Synced" : "Reconnecting..."}
             </span>
           )}
+          {mode === "desktop" && (updateAvailable || isUpdating) && (
+            <button
+              type="button"
+              className="primary update-pill-btn"
+              disabled={isUpdating}
+              title={updateStatus?.notes || `Update available: v${updateStatus?.latest_version}`}
+              onClick={() => setShowUpdateModal(true)}
+            >
+              {isUpdating
+                ? `Updating ${updatePct}%`
+                : `Update v${updateStatus?.latest_version}`}
+            </button>
+          )}
           <button type="button" onClick={() => setShowSettings(true)}>
             {mode === "desktop" ? "Officer Profile" : "Settings"}
           </button>
@@ -588,6 +701,38 @@ export const App: React.FC = () => {
           )}
         </div>
       </header>
+
+      {mode === "desktop" && isUpdating && updateStatus && (
+        <div className="extraction-banner" role="status" aria-live="polite">
+          <div className="extraction-banner-row">
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="spinner" />
+              <span>{updateStatus.message || `Updating to v${updateStatus.latest_version}...`}</span>
+            </div>
+            <span>{updatePct}%</span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${updatePct}%` }} />
+          </div>
+        </div>
+      )}
+
+      {showExtensionReloadBanner && (
+        <div className="update-ext-banner" role="status">
+          <div>
+            <strong>Extension Update Ready (v{appVersion})</strong>
+            <div className="muted">Click the toolbar icon if the panel closes after reloading.</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            <button type="button" className="primary" onClick={handleReloadExtension}>
+              Reload
+            </button>
+            <button type="button" onClick={() => setExtReloadDismissed(true)}>
+              Later
+            </button>
+          </div>
+        </div>
+      )}
 
       {showExtractionBanner && (
         <div className="extraction-banner" role="status" aria-live="polite">
@@ -670,6 +815,79 @@ export const App: React.FC = () => {
           {queueList}
           <div className="card">{reviewPanel}</div>
         </main>
+      )}
+
+      {showUpdateModal && updateStatus && mode === "desktop" && (
+        <div className="modal-backdrop" onClick={() => !isUpdating && setShowUpdateModal(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ margin: 0 }}>
+                Update Available: v{updateStatus.current_version} → v{updateStatus.latest_version}
+              </h3>
+              {updateStatus.size_bytes > 0 && (
+                <span className="muted">{formatBytesMb(updateStatus.size_bytes)} (LAN)</span>
+              )}
+            </div>
+
+            {updateStatus.notes ? (
+              <div className="card card-alt" style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>
+                {updateStatus.notes}
+              </div>
+            ) : (
+              <div className="muted">
+                A newer release is published on your 4080 server and ready for 1-click install.
+              </div>
+            )}
+
+            {!updateStatus.supported && (
+              <div className="flag-box flag-warning">
+                Running from a source checkout. Self-update is only enabled in the packaged{" "}
+                <code>JeffAutomation.exe</code> app.
+              </div>
+            )}
+
+            {extractionQueue.length > 0 && (
+              <div className="flag-box flag-warning">
+                Wait for active document extraction(s) to finish before installing this update.
+              </div>
+            )}
+
+            {extractionQueue.length === 0 && cases.length > 0 && (
+              <div className="flag-box flag-info">
+                You have <strong>{cases.length}</strong> open case(s) in your queue. Your open
+                cases, PDFs, Officer Profile, and portal mappings will be preserved across the
+                restart.
+              </div>
+            )}
+
+            {updateStatus.error && (
+              <div className="flag-box flag-error">{updateStatus.error}</div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                disabled={isUpdating}
+                onClick={() => setShowUpdateModal(false)}
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={isUpdating || !updateStatus.supported || extractionQueue.length > 0}
+                onClick={() => {
+                  setShowUpdateModal(false);
+                  void handleApplyUpdate();
+                }}
+              >
+                {isUpdating
+                  ? `Updating ${updatePct}%...`
+                  : `Download & Install v${updateStatus.latest_version}`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showSettings && (

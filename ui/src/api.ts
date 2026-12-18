@@ -4,7 +4,8 @@ import type {
   InspectionCase,
   OfficerProfile,
   PortalMappings,
-  QueuedExtractionJob
+  QueuedExtractionJob,
+  UpdateStatus
 } from "./types";
 
 const DEFAULT_HUB_ORIGIN = "http://127.0.0.1:47821";
@@ -49,6 +50,22 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function fetchHubState(): Promise<HubStateSnapshot> {
   return apiJson<HubStateSnapshot>("/api/state");
+}
+
+export async function fetchUpdateStatus(): Promise<UpdateStatus> {
+  return apiJson<UpdateStatus>("/api/updates/status");
+}
+
+export async function checkForUpdates(): Promise<UpdateStatus> {
+  return apiJson<UpdateStatus>("/api/updates/check", { method: "POST" });
+}
+
+export async function applyUpdate(): Promise<UpdateStatus> {
+  return apiJson<UpdateStatus>("/api/updates/apply", { method: "POST" });
+}
+
+export async function ackUpdateNotice(): Promise<UpdateStatus> {
+  return apiJson<UpdateStatus>("/api/updates/ack-notice", { method: "POST" });
 }
 
 export async function uploadSingleCase(files: File[]): Promise<InspectionCase> {

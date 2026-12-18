@@ -265,6 +265,21 @@ class DesktopLifecycleController:
                 except Exception:
                     pass
 
+    def exit_for_update(self) -> None:
+        """Stop tray, window, and hub cleanly WITHOUT purging ephemeral session/ files (#48)."""
+        self.allow_exit = True
+        if self._tray_icon is not None and hasattr(self._tray_icon, "stop"):
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        if self._window is not None and hasattr(self._window, "destroy"):
+            try:
+                self._window.destroy()
+            except Exception:
+                pass
+        self._shutdown_server_callback()
+
     def end_shift_and_quit(self) -> int:
         """Wipe all ephemeral local shift files, stop tray, destroy window, and exit hub."""
         removed = self._purge_callback()

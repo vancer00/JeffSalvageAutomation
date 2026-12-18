@@ -263,7 +263,36 @@ export interface PortalMappings {
   pages: Record<string, PortalPageMapping>;
 }
 
+export type UpdateState =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "applying"
+  | "up_to_date"
+  | "error";
+
+export interface UpdateStatus {
+  state: UpdateState;
+  current_version: string;
+  latest_version: string;
+  notes: string;
+  size_bytes: number;
+  sha256: string;
+  built_at: string;
+  progress: number;
+  message: string;
+  error: string;
+  supported: boolean;
+  last_checked_at: string;
+  just_updated_from: string;
+  last_error: string;
+}
+
 export interface HubStateSnapshot {
+  app_version?: string;
+  update_status?: UpdateStatus;
   active_case_id: string | null;
   cases: InspectionCase[];
   unassigned_receipts: UnassignedReceipt[];

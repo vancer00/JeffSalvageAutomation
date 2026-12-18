@@ -37,10 +37,12 @@ from shared.schemas import (
     StageAData,
     StageBData,
 )
+from shared.version import APP_VERSION
 
 from .config import HUB_HOST, HUB_PORT, HubConfig, resolve_ui_dist_dir
 from .ingestion import IngestionPipeline, WorkerClientProtocol, recompute_case_flags
 from .store import EphemeralSessionStore
+from .updater import UpdateManager, UpdateTransportProtocol
 from .wol import send_wol_packet
 
 _ALLOWED_ORIGIN_PREFIXES = (
@@ -139,6 +141,9 @@ def create_hub_app(
     wol_poll_interval: float = 1.5,
     require_token: bool = False,
     render_dpi: int = 300,
+    update_transport: UpdateTransportProtocol | None = None,
+    updater_is_frozen: bool | None = None,
+    updater_install_dir: Path | None = None,
 ) -> FastAPI:
     """Create the localhost-only Local Hub FastAPI + WebSocket application."""
     store = EphemeralSessionStore(data_dir=data_dir)
@@ -315,19 +320,35 @@ def create_hub_app(
         health_task = (
             asyncio.create_task(_server_health_monitor()) if worker_client is None else None
         )
+
+        async def _periodic_update_checker() -> None:
+            await asyncio.sleep(5)
+            while True:
+                if not extraction_jobs:
+                    try:
+                        await updater.check_for_updates(force=False, min_interval_seconds=600)
+                    except Exception:
+                        pass
+                await asyncio.sleep(600)
+
+        update_task = (
+            asyncio.create_task(_periodic_update_checker()) if worker_client is None else None
+        )
         try:
             yield
         finally:
             sweeper_task.cancel()
             if health_task is not None:
                 health_task.cancel()
+            if update_task is not None:
+                update_task.cancel()
             if queue_worker_task is not None:
                 queue_worker_task.cancel()
             await pipeline.aclose()
 
     app = FastAPI(
         title="JeffAutomation Local Hub",
-        version="0.3.0",
+        version=APP_VERSION,
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -347,6 +368,21 @@ def create_hub_app(
     app.state.ws_manager = ws_manager
     app.state.on_focus_window = None
     app.state.window_controller = None
+    app.state.on_update_exit = None
+
+    async def _on_update_status(status_payload: dict[str, Any]) -> None:
+        await ws_manager.broadcast("update_status_changed", {"update_status": status_payload})
+
+    updater = UpdateManager(
+        store=store,
+        on_status_changed=_on_update_status,
+        has_active_extractions=lambda: bool(extraction_jobs),
+        get_exit_callback=lambda: app.state.on_update_exit,
+        transport=update_transport,
+        is_frozen=updater_is_frozen,
+        install_dir=updater_install_dir,
+    )
+    app.state.updater = updater
 
     @app.post("/api/window/focus")
     async def focus_window() -> dict[str, bool]:
@@ -443,6 +479,8 @@ def create_hub_app(
     def _build_full_state() -> dict[str, Any]:
         return {
             **_build_queue_payload(),
+            "app_version": APP_VERSION,
+            "update_status": updater.status.to_dict(),
             "extraction_queue": _serialize_extraction_queue(),
             "gpu_status": pipeline.gpu_status,
             "officer_profile": store.load_officer_profile().model_dump(mode="json"),
@@ -453,6 +491,8 @@ def create_hub_app(
 
     async def _on_gpu_status(new_status: GpuStatus) -> None:
         await ws_manager.broadcast("gpu_status_changed", {"gpu_status": new_status})
+        if new_status == "ready" and worker_client is None and not extraction_jobs:
+            asyncio.create_task(updater.check_for_updates(force=False, min_interval_seconds=60))
 
     async def _on_progress(case_id: str, step: str, progress: float, active: bool = True) -> None:
         await ws_manager.broadcast(
@@ -464,11 +504,39 @@ def create_hub_app(
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "app_version": APP_VERSION,
             "host": HUB_HOST,
             "port": HUB_PORT,
             "gpu_status": pipeline.gpu_status,
             "case_count": len(store.cases),
         }
+
+    @app.get("/api/updates/status", dependencies=[Depends(verify_local_token)])
+    async def get_update_status() -> dict[str, Any]:
+        return updater.status.to_dict()
+
+    @app.post("/api/updates/check", dependencies=[Depends(verify_local_token)])
+    async def check_for_updates() -> dict[str, Any]:
+        return await updater.check_for_updates(force=True)
+
+    @app.post("/api/updates/apply", dependencies=[Depends(verify_local_token)])
+    async def apply_update() -> dict[str, Any]:
+        try:
+            return await updater.apply_update()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Update failed: {exc}"
+            ) from None
+
+    @app.post("/api/updates/ack-notice", dependencies=[Depends(verify_local_token)])
+    async def ack_update_notice() -> dict[str, Any]:
+        return await updater.ack_notices()
 
     @app.get("/api/state", dependencies=[Depends(verify_local_token)])
     async def get_state() -> dict[str, Any]:

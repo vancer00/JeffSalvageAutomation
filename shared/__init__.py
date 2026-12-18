@@ -49,6 +49,12 @@ from shared.schemas import (
     ValidationFlag,
     default_parts_labeling_items,
 )
+from shared.version import (
+    APP_VERSION,
+    is_newer_version,
+    normalize_version,
+    parse_semver,
+)
 from shared.vin import (
     VinCrossCheckResult,
     VinNormalization,
@@ -65,6 +71,7 @@ from shared.vin import (
 )
 
 __all__ = [
+    "APP_VERSION",
     "AddressData",
     "CaseStage",
     "CaseStatus",
@@ -108,10 +115,13 @@ __all__ = [
     "default_parts_labeling_items",
     "format_portal_date",
     "format_us_phone",
+    "is_newer_version",
     "normalize_part_label",
+    "normalize_version",
     "normalize_vin",
     "parse_address",
     "parse_dln_box",
+    "parse_semver",
     "parse_us_date",
     "reconcile_stage_a_receipts",
     "split_owner_and_dln",

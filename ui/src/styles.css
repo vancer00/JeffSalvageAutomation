@@ -970,3 +970,20 @@ textarea:focus {
   color: var(--muted);
   font-size: 11px;
 }
+
+.update-pill-btn {
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+
+.update-ext-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--primary-soft);
+  border-bottom: 1px solid var(--primary-border);
+  font-size: 12px;
+}

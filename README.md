@@ -25,5 +25,5 @@ See [PLAN.md](./PLAN.md) for the complete field-by-field architecture and phased
 - `shared/` — Shared Pydantic schemas (Stage A/B, Receipt, Title, Officer Profile), offline ISO 3779 VIN validator + handwriting repair engine, ownership classifier, and date formatter.
 - `ui/` — Shared React + TypeScript frontend components used by both the Desktop Companion App and Browser Extension Side Panel.
 - `forms/` — Blank Michigan TR-13A / TR-13B template metadata & crop coordinates (strictly no filled forms or PII).
-- `scripts/` — Setup and one-click launch scripts for Jeff's PC and the GPU PC.
+- `scripts/` — Setup and one-click launch scripts for Jeff's PC and the GPU PC, plus `build-release.ps1 -Version X.Y.Z -Notes "..." -Publish` to publish 1-click LAN updates to `%LOCALAPPDATA%\JeffAutomationServer\releases\`.
 - `tests/` — Unit tests and a local mock 4-page / 7-page HTML portal for safe offline end-to-end testing.

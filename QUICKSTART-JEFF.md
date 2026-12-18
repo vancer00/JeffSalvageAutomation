@@ -44,3 +44,11 @@
 3. **Quick Review:** Glance at the cropped handwriting snippets, paste missing Owner Phone numbers on `TR-13A (Rev. 08/26)` from the email, click any VIN repair pill if flagged, and eyeball the 2-column **Receipts Check** tab.
 4. **Fill State Portal:** Click **Fill Page** (or enable **Auto-fill on page load**)—JeffAutomation populates each wizard screen sequentially (including conditional DLN and 14 Theft Law boxes) and **never clicks Next or Submit**.
 5. **End Shift:** Click **End Shift & Purge** (or right-click the System Tray icon → **End Shift & Quit**) to immediately wipe all temporary PDFs/crops from `%LOCALAPPDATA%\JeffAutomation\session\`. *(A 24-hour automatic sweeper also cleans anything forgotten.)*
+
+---
+
+## Updating JeffAutomation (1-Click over LAN)
+Once the updater-enabled build (`v1.0.8`+) is installed in `C:\JeffAutomation\`, you no longer need to download or unzip updates manually:
+1. Whenever a new version is published on the 4080 server, an **`Update vX.Y.Z`** button appears in the top bar (or right-click the System Tray icon → **Check for Updates**).
+2. Click **`Update vX.Y.Z`** → **`Download & Install`**. The app downloads over the local network, verifies integrity, replaces the files safely, and restarts automatically (**all settings, portal mappings, and any open cases are preserved**).
+3. If the Chrome/Edge Side Panel shows **`Extension Update Ready — Reload`**, click **Reload** (and click the toolbar icon if the panel closes).

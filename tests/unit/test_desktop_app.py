@@ -204,3 +204,27 @@ def test_desktop_window_js_api_exposes_direct_controls_without_http() -> None:
     assert js_api.start_resize("invalid-edge") is False
     assert js_api.close() is True
     assert win.hidden is True
+
+
+def test_exit_for_update_preserves_session_without_purging() -> None:
+    """Verify exit_for_update() closes tray/window/server without wiping session files (#48)."""
+    tray_mod = _load_tray_module()
+    purged: list[bool] = []
+    shutdowns: list[bool] = []
+
+    ctrl = tray_mod.DesktopLifecycleController(
+        purge_callback=lambda: (purged.append(True), 5)[1],
+        shutdown_server_callback=lambda: shutdowns.append(True),
+    )
+    win = FakeWindow()
+    tray = FakeTray()
+    ctrl.attach_window(win)
+    ctrl.attach_tray(tray)
+
+    ctrl.exit_for_update()
+    assert purged == []
+    assert ctrl.purged_on_exit is False
+    assert ctrl.allow_exit is True
+    assert tray.stopped is True
+    assert win.destroyed is True
+    assert shutdowns == [True]

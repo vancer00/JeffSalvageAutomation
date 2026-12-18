@@ -118,6 +118,8 @@ declare global {
         request: (perms: { origins: string[] }) => Promise<boolean>;
       };
       runtime?: {
+        getManifest?: () => { version?: string };
+        reload?: () => void;
         onMessage?: {
           addListener: (cb: (msg: Record<string, unknown>) => boolean | void) => void;
           removeListener: (cb: (msg: Record<string, unknown>) => boolean | void) => void;
