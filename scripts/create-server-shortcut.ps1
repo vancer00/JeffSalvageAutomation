@@ -24,3 +24,15 @@ $shortcut.Description = "Start or restart the JeffAutomation 4080 Inference Serv
 $shortcut.Save()
 
 Write-Host "Created Desktop shortcut: $ShortcutPath" -ForegroundColor Green
+
+$MonitorShortcutPath = Join-Path $DesktopDir "Open JeffAutomation Monitor.lnk"
+$monShortcut = $shell.CreateShortcut($MonitorShortcutPath)
+$monShortcut.TargetPath = "explorer.exe"
+$monShortcut.Arguments = "http://127.0.0.1:47822/monitor"
+if (Test-Path $IconPath) {
+    $monShortcut.IconLocation = "$IconPath,0"
+}
+$monShortcut.Description = "Open the localhost-only JeffAutomation 4080 Server Monitor dashboard"
+$monShortcut.Save()
+
+Write-Host "Created Desktop shortcut: $MonitorShortcutPath" -ForegroundColor Green

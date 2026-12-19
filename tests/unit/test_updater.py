@@ -129,7 +129,9 @@ def test_worker_update_routes_auth_and_serving(tmp_path: Path) -> None:
     releases_dir.mkdir()
 
     app = main_mod.create_worker_app(
-        settings=cfg_mod.WorkerSettings(auth_token="lan-secret", releases_dir=releases_dir),
+        settings=cfg_mod.WorkerSettings(
+            auth_token="lan-secret", releases_dir=releases_dir, page_log_enabled=False
+        ),
         vision_client=_DummyVision(),
     )
     client = TestClient(app)

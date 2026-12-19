@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
 load_dotenv()
+
+LogFormat = Literal["jsonl", "csv", "both"]
 
 
 def default_releases_dir() -> Path:
@@ -17,6 +20,27 @@ def default_releases_dir() -> Path:
     if local_app_data:
         return Path(local_app_data) / "JeffAutomationServer" / "releases"
     return Path.home() / ".jeff_automation_server" / "releases"
+
+
+def default_logs_dir() -> Path:
+    """Resolve the default 4080 PII-free page log directory (never inside the git repo)."""
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "JeffAutomationServer" / "logs"
+    return Path.home() / ".jeff_automation_server" / "logs"
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _parse_log_format(raw: str | None) -> LogFormat:
+    val = (raw or "both").strip().lower()
+    if val in {"jsonl", "csv", "both"}:
+        return val  # type: ignore[return-value]
+    return "both"
 
 
 @dataclass(frozen=True)
@@ -31,11 +55,18 @@ class WorkerSettings:
     ollama_keep_alive: str = "10m"
     ollama_timeout_seconds: float = 120.0
     releases_dir: Path = field(default_factory=default_releases_dir)
+    page_log_enabled: bool = True
+    page_log_dir: Path = field(default_factory=default_logs_dir)
+    page_log_format: LogFormat = "both"
+    page_log_retention_days: int = 30
+    slow_page_ms: int = 10000
 
     @classmethod
     def from_env(cls) -> WorkerSettings:
         raw_rel = (os.getenv("WORKER_RELEASES_DIR") or "").strip()
         rel_dir = Path(raw_rel).expanduser() if raw_rel else default_releases_dir()
+        raw_log = (os.getenv("WORKER_LOG_DIR") or "").strip()
+        log_dir = Path(raw_log).expanduser() if raw_log else default_logs_dir()
         return cls(
             worker_host=os.getenv("WORKER_HOST", "0.0.0.0"),
             worker_port=int(os.getenv("WORKER_PORT", "47822")),
@@ -45,4 +76,9 @@ class WorkerSettings:
             ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "10m"),
             ollama_timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
             releases_dir=rel_dir,
+            page_log_enabled=_parse_bool(os.getenv("WORKER_PAGE_LOG_ENABLED"), True),
+            page_log_dir=log_dir,
+            page_log_format=_parse_log_format(os.getenv("WORKER_LOG_FORMAT")),
+            page_log_retention_days=max(0, int(os.getenv("WORKER_LOG_RETENTION_DAYS", "30"))),
+            slow_page_ms=max(100, int(os.getenv("WORKER_SLOW_PAGE_MS", "10000"))),
         )

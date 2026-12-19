@@ -60,7 +60,9 @@ def _sample_png_bytes() -> bytes:
 
 def test_worker_auth_enforced_and_health_open() -> None:
     cfg_mod, main_mod = _load_worker_modules()
-    settings = cfg_mod.WorkerSettings(auth_token="super-secret-lan-token", ollama_keep_alive="3m")
+    settings = cfg_mod.WorkerSettings(
+        auth_token="super-secret-lan-token", ollama_keep_alive="3m", page_log_enabled=False
+    )
     app = main_mod.create_worker_app(settings=settings, vision_client=MockVisionClient([]))
     client = TestClient(app)
 
@@ -86,7 +88,7 @@ def test_worker_auth_enforced_and_health_open() -> None:
 
 def test_tr13a_p1_combined_owner_dln_and_pass2_vin_reread() -> None:
     cfg_mod, main_mod = _load_worker_modules()
-    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
     mock = MockVisionClient(
         [
             # Pass 1 TR-13A P1 with corrupted VIN ('B' instead of '8') & business + MI DLN
@@ -138,7 +140,7 @@ def test_tr13a_p1_combined_owner_dln_and_pass2_vin_reread() -> None:
 
 def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
     cfg_mod, main_mod = _load_worker_modules()
-    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
     mock = MockVisionClient(
         [
             # Pass 1: control_number blank -> triggers Pass 2 red-boosted crop!
@@ -197,7 +199,7 @@ def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
 def test_vehicle_title_prefers_issuing_header_nj_over_conflicting_fl() -> None:
     """Verify NJ title with FL address resolves to NJ & captures Sharpie complaint (#38, #39)."""
     cfg_mod, main_mod = _load_worker_modules()
-    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
     mock = MockVisionClient(
         [
             # Pass 1: header says NEW JERSEY, but title_state mistakenly returned FL from address
@@ -237,7 +239,7 @@ def test_vehicle_title_prefers_issuing_header_nj_over_conflicting_fl() -> None:
 def test_worker_defaults_qwen3vl_4b_instruct_and_handles_nondict_parts_and_jpeg() -> None:
     """Verify qwen3-vl:4b-instruct defaults, parts_labeling guard, and JPEG upload (#45)."""
     cfg_mod, main_mod = _load_worker_modules()
-    settings = cfg_mod.WorkerSettings(auth_token="test-token")
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
     assert cfg_mod.WorkerSettings(auth_token="x").ollama_vision_model == "qwen3-vl:4b-instruct"
     assert cfg_mod.WorkerSettings(auth_token="x").ollama_keep_alive == "10m"
 

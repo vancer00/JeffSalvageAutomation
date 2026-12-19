@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import uuid
 from collections.abc import Awaitable, Callable
@@ -177,12 +178,15 @@ class HttpWorkerClient:
         self,
         image_bytes: bytes,
         kind_hint: DocumentKind | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         cfg = self._store.load_hub_config()
         url = cfg.worker_url.rstrip("/")
         headers = {}
         if cfg.worker_auth_token:
             headers["Authorization"] = f"Bearer {cfg.worker_auth_token}"
+        if job_id:
+            headers["X-Job-Id"] = job_id
         data = {"kind_hint": kind_hint} if kind_hint else {}
         is_jpeg = image_bytes[:3] == b"\xff\xd8\xff"
         file_tuple = (
@@ -347,17 +351,24 @@ class IngestionPipeline:
         self,
         prepared: list[tuple[int, str, bytes, DocumentKind | None]],
         on_page_done: Callable[[int, str], Awaitable[None]] | None = None,
+        job_id: str | None = None,
     ) -> list[tuple[DocumentKind, dict[str, Any]]]:
         """Fan out page extraction cleanly with bounded 2-slot RTX 4080 concurrency (#45)."""
         sem = asyncio.Semaphore(2)
         completed = 0
+        accepts_job_id = "job_id" in inspect.signature(self._worker.extract_page).parameters
 
         async def _run_one(
             _idx: int, label: str, vlm_bytes: bytes, hint: DocumentKind | None
         ) -> tuple[DocumentKind, dict[str, Any]]:
             nonlocal completed
             async with sem:
-                res = await self._worker.extract_page(vlm_bytes, kind_hint=hint)
+                if accepts_job_id and job_id:
+                    res = await self._worker.extract_page(
+                        vlm_bytes, kind_hint=hint, job_id=job_id
+                    )  # type: ignore[call-arg]
+                else:
+                    res = await self._worker.extract_page(vlm_bytes, kind_hint=hint)
             completed += 1
             if on_page_done:
                 await on_page_done(completed, label)
@@ -807,7 +818,9 @@ class IngestionPipeline:
                         0.22 + 0.68 * (done_count / total_pages),
                     )
 
-            extracted = await self._extract_prepared_pages_concurrent(vlm_jobs, _on_pg_done)
+            extracted = await self._extract_prepared_pages_concurrent(
+                vlm_jobs, _on_pg_done, job_id=case_id
+            )
             for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
                 rendered_files[f_idx]["pages"][pg_idx]["kind"] = kind
                 rendered_files[f_idx]["pages"][pg_idx]["fields"] = fields
@@ -1171,7 +1184,10 @@ class IngestionPipeline:
                         0.22 + 0.68 * (done_count / total_pages),
                     )
 
-            extracted = await self._extract_prepared_pages_concurrent(vlm_jobs, _on_pg_done)
+            batch_job_id = f"batch-{uuid.uuid4().hex[:8]}"
+            extracted = await self._extract_prepared_pages_concurrent(
+                vlm_jobs, _on_pg_done, job_id=batch_job_id
+            )
             for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
                 parsed_docs[f_idx]["pages"][pg_idx][4] = kind
                 parsed_docs[f_idx]["pages"][pg_idx][5] = fields

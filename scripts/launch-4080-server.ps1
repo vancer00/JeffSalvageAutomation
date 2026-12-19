@@ -43,7 +43,7 @@ for ($i = 0; $i -lt 30; $i++) {
         $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
         if ($resp.status -eq "ok" -or $resp.status -eq "degraded") {
             $healthy = $true
-            $ollamaOk = [bool]$resp.ollama_ok
+            $ollamaOk = [bool]$resp.ollama_reachable
             break
         }
     } catch {
@@ -55,11 +55,17 @@ if ($healthy) {
     $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } |
         Select-Object -First 1).IPAddress
+    $logDir = $env:WORKER_LOG_DIR
+    if (-not $logDir) {
+        $logDir = Join-Path $env:LOCALAPPDATA "JeffAutomationServer\logs"
+    }
     Write-Host ""
     Write-Host "  SERVER ONLINE!" -ForegroundColor Green
     if ($lanIp) {
         Write-Host "  LAN URL : http://${lanIp}:$Port" -ForegroundColor Green
     }
+    Write-Host "  Monitor : http://127.0.0.1:$Port/monitor" -ForegroundColor Cyan
+    Write-Host "  Logs    : $logDir" -ForegroundColor Gray
     Write-Host "  Ollama  : $(if ($ollamaOk) { 'Ready' } else { 'Warming up / check Ollama' })" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "Closing in 3 seconds (server continues running in the background)..."

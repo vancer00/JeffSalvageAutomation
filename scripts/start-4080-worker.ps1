@@ -36,6 +36,20 @@ if ((Test-Path $OllamaExe) -and -not (Get-Process -Name "ollama" -ErrorAction Si
     Start-Sleep -Seconds 2
 }
 
+$LogDir = $env:WORKER_LOG_DIR
+if (-not $LogDir) {
+    if ($env:LOCALAPPDATA) {
+        $LogDir = Join-Path $env:LOCALAPPDATA "JeffAutomationServer\logs"
+    } else {
+        $LogDir = Join-Path $HOME ".jeff_automation_server\logs"
+    }
+}
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$ErrLog = Join-Path $LogDir "worker-errors.log"
+if ((Test-Path $ErrLog) -and ((Get-Item $ErrLog).Length -gt 2MB)) {
+    Move-Item -Path $ErrLog -Destination "$ErrLog.1" -Force -ErrorAction SilentlyContinue
+}
+
 $env:PYTHONPATH = "$RepoRoot;$WorkerDir"
 Set-Location $WorkerDir
-& $PythonExe -m uvicorn app.main:app --host $env:WORKER_HOST --port $env:WORKER_PORT --no-access-log --log-level warning
+& $PythonExe -m uvicorn app.main:app --host $env:WORKER_HOST --port $env:WORKER_PORT --no-access-log --log-level warning 2>> $ErrLog

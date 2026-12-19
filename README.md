@@ -7,7 +7,7 @@ See [PLAN.md](./PLAN.md) for the complete field-by-field architecture and phased
 ## Privacy & In-House Guarantees
 
 - **Zero external data bleed:** No cloud AI, no external OCR, no telemetry, no external CDNs.
-- **Stateless GPU offload:** The RTX 4080 inference worker processes images strictly in RAM with zero disk writes and no PII logging.
+- **Stateless GPU offload:** The RTX 4080 inference worker processes images strictly in RAM with zero uploaded images or PII ever written to disk (only PII-free operational page metadata is written to rotating local logs in `%LOCALAPPDATA%\JeffAutomationServer\logs`, viewable via the localhost-only `http://127.0.0.1:47822/monitor` dashboard).
 - **Temporary local storage only:** Inspection PDFs and extracted case data live only in an ephemeral local session folder on Jeff's Windows PC and are purged upon completion or retention expiry.
 - **Human-in-the-loop:** Jeff logs into the State portal normally, reviews extracted fields alongside cropped scan snippets, and submits every page himself.
 

@@ -144,8 +144,10 @@ def test_mock_portal_contains_all_11_pages_and_14_theft_parts() -> None:
     assert "150" in stage_a_html and "150" in stage_b_html
 
 
-def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: Any) -> None:
-    """Stress-test 10 synthetic pages on inference-worker: 0 disk writes, 0 PII logged."""
+def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(
+    capsys: Any, tmp_path: Path
+) -> None:
+    """Stress-test 10 synthetic pages: 0 repo writes, 0 PII in stdout or external logs."""
     worker_dir = REPO_ROOT / "inference-worker"
     pkg_name = "inference_worker_audit_pkg"
     if pkg_name not in sys.modules:
@@ -164,6 +166,10 @@ def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: An
 
     sentinel_owner = "SENTINEL_PII_JOHN_DOE_999"
     sentinel_dln = "S999888777666"
+    sentinel_vin = "1HGCM82633A004352"
+    sentinel_title = "MI-000111222"
+    sentinel_street = "999 Private Lane"
+    sentinel_token = "audit-token"
 
     class AuditMockVision:
         async def is_healthy(self) -> bool:
@@ -173,9 +179,9 @@ def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: An
             return {
                 "form_revision": "08/26",
                 "owner_name_and_dln_raw": f"{sentinel_owner} {sentinel_dln}",
-                "vin": "1HGCM82633A004352",
-                "title_number": "MI-000111222",
-                "street": "999 Private Lane",
+                "vin": sentinel_vin,
+                "title_number": sentinel_title,
+                "street": sentinel_street,
                 "city": "Lansing",
                 "state": "MI",
                 "zip_code": "48911",
@@ -188,9 +194,15 @@ def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: An
             if p.is_file() and "__pycache__" not in p.parts
         }
 
+    log_dir = tmp_path / "server_logs"
     before = snapshot_files(worker_dir)
     app = main_mod.create_worker_app(
-        settings=cfg_mod.WorkerSettings(auth_token="audit-token"),
+        settings=cfg_mod.WorkerSettings(
+            auth_token=sentinel_token,
+            page_log_enabled=True,
+            page_log_dir=log_dir,
+            page_log_format="both",
+        ),
         vision_client=AuditMockVision(),
     )
     client = TestClient(app)
@@ -201,9 +213,11 @@ def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: An
     png_bytes = buf.getvalue()
 
     for idx in range(10):
+        # Even if a buggy client sends PII in X-Job-Id, sanitizer must strip it
+        job_hdr = sentinel_owner if idx == 0 else f"case-0000000{idx}"
         resp = client.post(
             "/v1/extract-page",
-            headers={"Authorization": "Bearer audit-token"},
+            headers={"Authorization": f"Bearer {sentinel_token}", "X-Job-Id": job_hdr},
             files={"file": (f"batch_{idx}.png", png_bytes, "image/png")},
             data={"kind_hint": "TR-13A_P1"},
         )
@@ -214,10 +228,28 @@ def test_inference_worker_zero_disk_writes_and_zero_pii_stdout_stress(capsys: An
     captured = capsys.readouterr()
 
     assert after == before, f"Unexpected disk writes inside inference-worker/: {after - before}"
-    assert sentinel_owner not in captured.out
-    assert sentinel_owner not in captured.err
-    assert sentinel_dln not in captured.out
-    assert sentinel_dln not in captured.err
+    sentinels = (
+        sentinel_owner,
+        sentinel_dln,
+        sentinel_vin,
+        sentinel_title,
+        sentinel_street,
+        sentinel_token,
+    )
+    for secret in sentinels:
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+    # Verify all 10 pages logged externally with ZERO PII in JSONL, CSV, or server logs
+    jsonl_files = list(log_dir.glob("pages-*.jsonl"))
+    csv_files = list(log_dir.glob("pages-*.csv"))
+    assert len(jsonl_files) == 1
+    assert len(csv_files) == 1
+    assert len(jsonl_files[0].read_text(encoding="utf-8").splitlines()) == 10
+    for log_file in log_dir.iterdir():
+        text = log_file.read_text(encoding="utf-8")
+        for secret in sentinels:
+            assert secret not in text, f"PII sentinel {secret!r} leaked into {log_file.name}"
 
 
 def test_quickstart_guide_exists_and_covers_all_4_onboarding_steps() -> None:
