@@ -259,3 +259,21 @@ def test_quickstart_guide_exists_and_covers_all_4_onboarding_steps() -> None:
     assert "Officer Profile" in guide
     assert "Map Fields" in guide
     assert "End Shift & Purge" in guide
+
+
+def test_ui_avoids_native_browser_dialogs_and_styles_update_button() -> None:
+    """Prevent Chrome Side Panel dialog-suppression regressions (#49) & verify Update pill (#50)."""
+    ui_src = REPO_ROOT / "ui" / "src"
+    native_dialog_re = re.compile(r"\b(?:window\.)?(?:confirm|alert|prompt)\s*\(")
+    for path in ui_src.rglob("*"):
+        if path.is_file() and path.suffix in {".ts", ".tsx"}:
+            text = path.read_text(encoding="utf-8")
+            assert not native_dialog_re.search(text), (
+                f"Native browser dialog found in {path.relative_to(REPO_ROOT)}"
+            )
+
+    app_tsx = (ui_src / "App.tsx").read_text(encoding="utf-8")
+    css = (ui_src / "styles.css").read_text(encoding="utf-8")
+    assert 'className="update-pill-btn"' in app_tsx
+    assert 'className="primary update-pill-btn"' not in app_tsx
+    assert "#0284c7" in css and "#0ea5e9" in css

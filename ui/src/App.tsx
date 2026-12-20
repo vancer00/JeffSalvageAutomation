@@ -138,6 +138,12 @@ export const App: React.FC = () => {
   const [focusTarget, setFocusTarget] = useState<CropFocusTarget | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: "wipe_case"; caseId: string; label: string }
+    | { kind: "end_shift" }
+    | null
+  >(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [extReloadDismissed, setExtReloadDismissed] = useState(false);
@@ -337,11 +343,44 @@ export const App: React.FC = () => {
     if (next) void selectCase(next.case_id);
   };
 
-  const handleEndShift = async () => {
-    if (!window.confirm("End Shift & Purge ALL temporary local PDFs and case data on this PC?")) {
-      return;
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !confirmBusy) {
+        setPendingConfirm(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingConfirm, confirmBusy]);
+
+  const handleEndShift = () => {
+    setPendingConfirm({ kind: "end_shift" });
+  };
+
+  const handleConfirmAction = async () => {
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    setErrorBanner("");
+    try {
+      if (pendingConfirm.kind === "wipe_case") {
+        await wipeCase(pendingConfirm.caseId);
+      } else {
+        await purgeSession();
+      }
+      setPendingConfirm(null);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : pendingConfirm.kind === "wipe_case"
+            ? "Failed to wipe case"
+            : "Failed to purge local shift files"
+      );
+      setPendingConfirm(null);
+    } finally {
+      setConfirmBusy(false);
     }
-    await purgeSession();
   };
 
   const handleApplyUpdate = async () => {
@@ -518,9 +557,11 @@ export const App: React.FC = () => {
           type="button"
           className="danger"
           onClick={() => {
-            if (window.confirm("Wipe this case and delete its local files?")) {
-              void wipeCase(activeCase.case_id);
-            }
+            setPendingConfirm({
+              kind: "wipe_case",
+              caseId: activeCase.case_id,
+              label: activeCase.display_label || activeCase.case_id
+            });
           }}
         >
           Wipe Case
@@ -635,21 +676,33 @@ export const App: React.FC = () => {
           {mode === "desktop" && (updateAvailable || isUpdating) && (
             <button
               type="button"
-              className="primary update-pill-btn"
+              className="update-pill-btn"
               disabled={isUpdating}
               title={updateStatus?.notes || `Update available: v${updateStatus?.latest_version}`}
               onClick={() => setShowUpdateModal(true)}
             >
-              {isUpdating
-                ? `Updating ${updatePct}%`
-                : `Update v${updateStatus?.latest_version}`}
+              <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  d="M8 2v7.5m0 0L4.8 6.3M8 9.5l3.2-3.2M3 12.5h10"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>
+                {isUpdating
+                  ? `Updating ${updatePct}%`
+                  : `Update v${updateStatus?.latest_version}`}
+              </span>
             </button>
           )}
           <button type="button" onClick={() => setShowSettings(true)}>
             {mode === "desktop" ? "Officer Profile" : "Settings"}
           </button>
           {mode === "desktop" && (
-            <button type="button" className="danger" onClick={() => void handleEndShift()}>
+            <button type="button" className="danger" onClick={handleEndShift}>
               End Shift &amp; Purge
             </button>
           )}
@@ -884,6 +937,61 @@ export const App: React.FC = () => {
                 {isUpdating
                   ? `Updating ${updatePct}%...`
                   : `Download & Install v${updateStatus.latest_version}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingConfirm && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!confirmBusy) setPendingConfirm(null);
+          }}
+        >
+          <div
+            className="modal confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="confirm-modal-title" style={{ margin: 0 }}>
+              {pendingConfirm.kind === "wipe_case" ? "Wipe Case?" : "End Shift & Purge?"}
+            </h3>
+            <div style={{ fontSize: 12, lineHeight: 1.45 }}>
+              {pendingConfirm.kind === "wipe_case" ? (
+                <>
+                  Delete local files and remove <strong>{pendingConfirm.label}</strong> from the
+                  shift queue?
+                </>
+              ) : (
+                <>
+                  End shift and permanently wipe <strong>ALL</strong> temporary local PDFs,
+                  crops, and case data on this PC?
+                </>
+              )}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setPendingConfirm(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger-solid"
+                disabled={confirmBusy}
+                onClick={() => void handleConfirmAction()}
+              >
+                {confirmBusy
+                  ? "Working..."
+                  : pendingConfirm.kind === "wipe_case"
+                    ? "Wipe Case"
+                    : "End Shift & Purge"}
               </button>
             </div>
           </div>
