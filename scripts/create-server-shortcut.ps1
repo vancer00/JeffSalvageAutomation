@@ -25,10 +25,21 @@ $shortcut.Save()
 
 Write-Host "Created Desktop shortcut: $ShortcutPath" -ForegroundColor Green
 
+$WorkerPort = 47822
+$EnvFile = Join-Path $RepoRoot ".env"
+if (Test-Path $EnvFile) {
+    Get-Content $EnvFile | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -match "^WORKER_PORT\s*=\s*(\d+)") {
+            $WorkerPort = [int]$Matches[1]
+        }
+    }
+}
+
 $MonitorShortcutPath = Join-Path $DesktopDir "Open JeffAutomation Monitor.lnk"
 $monShortcut = $shell.CreateShortcut($MonitorShortcutPath)
 $monShortcut.TargetPath = "explorer.exe"
-$monShortcut.Arguments = "http://127.0.0.1:47822/monitor"
+$monShortcut.Arguments = "http://127.0.0.1:$WorkerPort/monitor"
 if (Test-Path $IconPath) {
     $monShortcut.IconLocation = "$IconPath,0"
 }

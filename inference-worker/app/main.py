@@ -137,6 +137,7 @@ def create_worker_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        logger.prune_old_logs()
         logger.log_server_event(
             "startup",
             version=APP_VERSION,

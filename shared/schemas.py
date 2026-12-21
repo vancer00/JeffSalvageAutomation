@@ -92,7 +92,7 @@ class MechanicCertification(BaseModel):
 
 
 class MajorComponentPartRow(BaseModel):
-    """One row from TR-13A Page 2 (Part 3 10-row x 6-column Major Component Parts table)."""
+    """One row from TR-13A Page 2 (Part 3 8-row x 6-column Major Component Parts table)."""
 
     part_name: str = ""
     year: str = ""

@@ -425,12 +425,6 @@ textarea:focus {
   background: var(--primary-soft);
 }
 
-.dropzone.disabled-busy {
-  opacity: 0.55;
-  cursor: wait;
-  pointer-events: none;
-}
-
 .extraction-banner {
   background: var(--extraction-bg);
   color: #ffffff;

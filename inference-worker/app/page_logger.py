@@ -134,9 +134,6 @@ class PageActivityLogger:
         self._lock = threading.Lock()
         self._last_pruned_date: date | None = None
 
-        if self.enabled:
-            self._prune_if_needed(self._clock().date())
-
     def _prune_if_needed(self, today: date) -> int:
         """Delete rotated pages-*/server-* files older than retention_days."""
         if not self.enabled or self.retention_days <= 0:

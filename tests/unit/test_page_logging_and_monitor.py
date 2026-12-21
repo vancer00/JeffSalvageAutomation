@@ -152,10 +152,12 @@ def test_page_logger_retention_and_disabled(tmp_path: Path) -> None:
     assert logger_keep.prune_old_logs() == 0
     assert old_jsonl.exists()
 
-    # retention_days=30 prunes old files but keeps recent
+    # retention_days=30 prunes old files on explicit prune/lifespan (not during __init__)
     logger_30 = logger_mod.PageActivityLogger(
         log_dir, enabled=True, retention_days=30, clock=lambda: today
     )
+    assert old_jsonl.exists()
+    assert logger_30.prune_old_logs() == 3
     assert not old_jsonl.exists()
     assert not old_csv.exists()
     assert not old_srv.exists()

@@ -112,14 +112,24 @@ def cmd_issue(args: argparse.Namespace, owner: str, repo: str, dry_run: bool) ->
     base_url = f"{API_BASE}/repos/{owner}/{repo}/issues"
 
     if args.issue_action == "list":
-        query = urllib.parse.urlencode({"state": args.state, "per_page": args.limit})
-        url = f"{base_url}?{query}"
         if dry_run:
-            print(f"DRY-RUN: GET {url}")
+            query = urllib.parse.urlencode({"state": args.state, "per_page": 100})
+            print(f"DRY-RUN: GET {base_url}?{query}")
             return 0
         token = get_github_token()
-        items = github_request("GET", url, token)
-        issues = [item for item in items if "pull_request" not in item]
+        issues: list[dict[str, Any]] = []
+        page = 1
+        while len(issues) < args.limit:
+            query = urllib.parse.urlencode(
+                {"state": args.state, "per_page": 100, "page": page}
+            )
+            batch = github_request("GET", f"{base_url}?{query}", token)
+            if not batch:
+                break
+            issues.extend(item for item in batch if "pull_request" not in item)
+            if len(batch) < 100:
+                break
+            page += 1
         for item in issues[: args.limit]:
             print(f"#{item['number']} [{item['state']}] {item['title']}")
         if not issues:
@@ -232,7 +242,8 @@ def cmd_release(args: argparse.Namespace, owner: str, repo: str, dry_run: bool) 
     except RuntimeError as exc:
         if "already_exists" not in str(exc):
             raise
-        by_tag_url = f"{API_BASE}/repos/{owner}/{repo}/releases/tags/{urllib.parse.quote(args.tag)}"
+        safe_tag = urllib.parse.quote(args.tag, safe="")
+        by_tag_url = f"{API_BASE}/repos/{owner}/{repo}/releases/tags/{safe_tag}"
         release = github_request("GET", by_tag_url, token)
     release_id = release["id"]
 

@@ -12,9 +12,11 @@ datas = [
     (str(ROOT / "forms" / "tr13b_0417.json"), "forms"),
     (str(ROOT / "assets" / "app-icon.ico"), "assets"),
     (str(ROOT / "assets" / "app-icon.png"), "assets"),
-    (str(ROOT / "local-hub" / "app"), "local-hub/app"),
     (str(ROOT / "ui" / "dist"), "ui/dist"),
 ]
+# Bundle only Python sources from local-hub/app (exclude __pycache__/*.pyc bloat) (#62)
+for _py in (ROOT / "local-hub" / "app").glob("*.py"):
+    datas.append((str(_py), "local-hub/app"))
 datas += collect_data_files("webview")
 datas += collect_data_files("certifi")
 

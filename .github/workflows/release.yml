@@ -8,7 +8,7 @@ on:
     branches: ["main"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify-and-build:
@@ -38,6 +38,17 @@ jobs:
           python -m pip install -e ".[dev]"
           python -m pip install -r local-hub/requirements.txt -r inference-worker/requirements.txt -r desktop-app/requirements.txt pyinstaller
 
+      - name: Verify release tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVer = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $appVer = python -c "from shared.version import APP_VERSION; print(APP_VERSION)"
+          if ($tagVer -ne $appVer.Trim()) {
+            throw "Tag version '$tagVer' does not match shared/version.py APP_VERSION '$appVer'"
+          }
+
       - name: Install & build offline UI (Desktop + Side Panel)
         working-directory: ui
         shell: pwsh
@@ -65,18 +76,34 @@ jobs:
       - name: Build standalone portable JeffAutomation-OptiPlex.zip
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
         shell: pwsh
-        run: .\scripts\build-release.ps1
+        run: .\scripts\build-release.ps1 -SkipUiBuild
 
-      - name: Upload portable zip artifact
+      - name: Upload portable zip & manifest artifacts
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: JeffAutomation-OptiPlex
-          path: dist/JeffAutomation-OptiPlex.zip
+          path: |
+            dist/JeffAutomation-OptiPlex.zip
+            dist/update-manifest.json
+
+  publish-release:
+    needs: verify-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: JeffAutomation-OptiPlex
+          path: dist
 
       - name: Publish GitHub Release on v* tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/JeffAutomation-OptiPlex.zip
+          files: |
+            dist/JeffAutomation-OptiPlex.zip
+            dist/update-manifest.json
           generate_release_notes: true

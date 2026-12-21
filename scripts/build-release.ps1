@@ -17,13 +17,17 @@
 
 .PARAMETER ReleasesDir
     Optional explicit destination directory used with -Publish.
+
+.PARAMETER SkipUiBuild
+    Skip rebuilding ui/dist and browser-extension/sidepanel (for CI jobs that already built UI).
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$Notes = "",
     [switch]$Publish,
-    [string]$ReleasesDir = ""
+    [string]$ReleasesDir = "",
+    [switch]$SkipUiBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,6 +92,8 @@ if (-not (Test-Path $VenvPython)) {
 
 $VersionPyPath = Join-Path $RepoRoot "shared\version.py"
 $ManifestJsonPath = Join-Path $RepoRoot "browser-extension\manifest.json"
+$PyprojectPath = Join-Path $RepoRoot "pyproject.toml"
+$UiPkgPath = Join-Path $RepoRoot "ui\package.json"
 
 # 0. Resolve & optionally sync canonical version
 if ($Version) {
@@ -110,8 +116,29 @@ if ($Version) {
         "`${1}`"$CleanVersion`""
     )
     Write-TextUtf8NoBom -Path $ManifestJsonPath -Text $updatedExt
+
+    if (Test-Path $PyprojectPath) {
+        $ppText = [System.IO.File]::ReadAllText($PyprojectPath)
+        $updatedPp = [System.Text.RegularExpressions.Regex]::Replace(
+            $ppText,
+            '(?m)^(version\s*=\s*)"[^"]+"',
+            "`${1}`"$CleanVersion`""
+        )
+        Write-TextUtf8NoBom -Path $PyprojectPath -Text $updatedPp
+    }
+
+    if (Test-Path $UiPkgPath) {
+        $pkgText = [System.IO.File]::ReadAllText($UiPkgPath)
+        $updatedPkg = [System.Text.RegularExpressions.Regex]::Replace(
+            $pkgText,
+            '("version"\s*:\s*)"[^"]+"',
+            "`${1}`"$CleanVersion`""
+        )
+        Write-TextUtf8NoBom -Path $UiPkgPath -Text $updatedPkg
+    }
+
     $ResolvedVersion = $CleanVersion
-    Write-Host "Synced canonical version to $ResolvedVersion (shared/version.py + manifest.json)" -ForegroundColor Cyan
+    Write-Host "Synced canonical version to $ResolvedVersion (version.py + manifest.json + pyproject.toml + ui/package.json)" -ForegroundColor Cyan
 } else {
     $pyText = [System.IO.File]::ReadAllText($VersionPyPath)
     $m = [System.Text.RegularExpressions.Regex]::Match($pyText, 'APP_VERSION\s*=\s*"([^"]+)"')
@@ -124,13 +151,17 @@ if ($Version) {
 Write-Host "=== Building JeffAutomation Portable Release v$ResolvedVersion ===" -ForegroundColor Cyan
 
 # 1. Build shared React UI (Desktop bundle + Chrome/Edge Side Panel bundle)
-Write-Host "[1/4] Building shared React UI (Desktop + Side Panel)..."
-Set-Location (Join-Path $RepoRoot "ui")
-if (-not (Test-Path "node_modules")) {
-    Invoke-Checked "npm ci" { npm ci }
+if ($SkipUiBuild) {
+    Write-Host "[1/4] Skipping React UI build (-SkipUiBuild)..."
+} else {
+    Write-Host "[1/4] Building shared React UI (Desktop + Side Panel)..."
+    Set-Location (Join-Path $RepoRoot "ui")
+    if (-not (Test-Path "node_modules")) {
+        Invoke-Checked "npm ci" { npm ci }
+    }
+    Invoke-Checked "npm run build" { npm run build }
+    Invoke-Checked "npm run build:sidepanel" { npm run build:sidepanel }
 }
-Invoke-Checked "npm run build" { npm run build }
-Invoke-Checked "npm run build:sidepanel" { npm run build:sidepanel }
 
 # 2. Build standalone portable JeffAutomation.exe via PyInstaller
 Write-Host "[2/4] Packaging standalone JeffAutomation.exe..."
