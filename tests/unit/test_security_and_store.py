@@ -223,3 +223,37 @@ def test_failed_ingestion_cleans_up_orphaned_pii_files(tmp_path: Path) -> None:
     cases_dir = store.session_dir / "cases"
     leftovers = list(cases_dir.rglob("*")) if cases_dir.exists() else []
     assert leftovers == [], f"Orphaned PII files remained: {leftovers}"
+
+
+def test_local_hub_sets_no_store_headers_and_lazy_imports_numpy(tmp_path: Path) -> None:
+    """Enforce Cache-Control: no-store on /api/* (persistent WebView2 cache) & lazy numpy (#75)."""
+    import subprocess
+
+    _, store_mod, _, main_mod = _load_hub_modules()
+    app = main_mod.create_hub_app(data_dir=tmp_path / "data")
+    store = app.state.store
+    store.save_asset_bytes("cases/case-1/crops/vin.png", b"\x89PNG\r\n\x1a\n")
+
+    client = TestClient(app)
+    for url in ("/api/state", "/api/health", "/api/assets/cases/case-1/crops/vin.png"):
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert "no-store" in resp.headers.get("cache-control", "").lower()
+        assert resp.headers.get("pragma", "").lower() == "no-cache"
+
+    hub_init = str(HUB_DIR / "app" / "__init__.py")
+    hub_app_dir = str(HUB_DIR / "app")
+    lazy_data_dir = str(tmp_path / "lazy")
+    script = (
+        "import importlib, importlib.util, pathlib, sys; "
+        f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+        f"spec = importlib.util.spec_from_file_location('lh_lazy', {hub_init!r}, "
+        f"submodule_search_locations=[{hub_app_dir!r}]); "
+        "mod = importlib.util.module_from_spec(spec); sys.modules['lh_lazy'] = mod; "
+        "spec.loader.exec_module(mod); "
+        "main_mod = importlib.import_module('lh_lazy.main'); "
+        f"main_mod.create_hub_app(data_dir=pathlib.Path({lazy_data_dir!r})); "
+        "assert 'numpy' not in sys.modules, 'numpy was eagerly imported on Local Hub startup'"
+    )
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout

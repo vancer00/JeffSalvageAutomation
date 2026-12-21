@@ -16,7 +16,6 @@ from typing import Any, Protocol
 import httpx
 from PIL import Image, ImageOps, ImageSequence
 
-from shared.crops import extract_dynamic_crops, extract_template_crops, image_to_png_bytes
 from shared.dates import parse_us_date
 from shared.schemas import (
     AddressData,
@@ -501,6 +500,8 @@ class IngestionPipeline:
         rel_img: str | None,
     ) -> tuple[bytes, bytes]:
         """Encode viewer PNG (optionally saving to session/) + compact 1600px JPEG for VLM."""
+        from shared.crops import image_to_png_bytes
+
         png_bytes = image_to_png_bytes(img)
         if rel_img:
             self._store.save_asset_bytes(rel_img, png_bytes)
@@ -703,6 +704,8 @@ class IngestionPipeline:
         if kind not in template_map:
             return crops_meta
 
+        from shared.crops import extract_template_crops
+
         tpl_name, tpl_page = template_map[kind]
         sliced = extract_template_crops(
             image, tpl_name, page_index=tpl_page, text_lines=text_lines
@@ -747,6 +750,8 @@ class IngestionPipeline:
                     continue
         if not parsed_bboxes:
             return {}
+        from shared.crops import extract_dynamic_crops
+
         sliced = extract_dynamic_crops(image, parsed_bboxes)
         crops_meta: dict[str, FieldCropMeta] = {}
         for field_name, res in sliced.items():
@@ -1111,6 +1116,8 @@ class IngestionPipeline:
                 crops: dict[str, FieldCropMeta] = {}
                 merged: dict[str, Any] = {}
                 for pg_idx, img, text_lines, kind, fields in page_entries:
+                    from shared.crops import image_to_png_bytes
+
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
@@ -1156,6 +1163,8 @@ class IngestionPipeline:
                 crops = {}
                 stage_a = StageAData()
                 for pg_idx, img, text_lines, kind, fields in page_entries:
+                    from shared.crops import image_to_png_bytes
+
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
@@ -1242,6 +1251,8 @@ class IngestionPipeline:
                 )
                 page_urls = []
                 for pg_idx, img, _text_lines, kind, fields in page_entries:
+                    from shared.crops import image_to_png_bytes
+
                     rel_img = f"cases/{target.case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
@@ -1284,6 +1295,8 @@ class IngestionPipeline:
                 donor_vins: list[str] = []
                 seller_hint = ""
                 for pg_idx, img, _text_lines, _, fields in page_entries:
+                    from shared.crops import image_to_png_bytes
+
                     rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")

@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from PIL import Image
 
 BBox = tuple[float, float, float, float]
@@ -64,6 +63,8 @@ def detect_ink_content_box(image: Image.Image, edge_ignore_frac: float = 0.015) 
     """
     small = _downscale_rgb(image, max_dim=900)
     sw, sh = small.size
+    import numpy as np
+
     arr = np.asarray(small, dtype=np.uint8)
     ink = arr.min(axis=2) < 205
 
@@ -100,6 +101,8 @@ def detect_tr13a_gray_banners(image: Image.Image) -> tuple[float, float] | None:
     """
     small = _downscale_rgb(image, max_dim=800)
     sw, sh = small.size
+    import numpy as np
+
     arr = np.asarray(small, dtype=np.int16)
     lum = (arr[:, :, 0] + arr[:, :, 1] + arr[:, :, 2]) / 3.0
     spread = arr.max(axis=2) - arr.min(axis=2)
@@ -155,6 +158,8 @@ def detect_table_frame_box(image: Image.Image) -> BBox | None:
     w, h = rgb.size
     if w < 20 or h < 20:
         return None
+    import numpy as np
+
     arr = np.asarray(rgb, dtype=np.uint8)
     gray = arr.min(axis=2)
 
@@ -334,6 +339,8 @@ def refine_bbox_for_value_below(
     if probe_bottom <= cur_bottom + 2 or right - left < 8:
         return bbox
 
+    import numpy as np
+
     strip = np.asarray(rgb.crop((left, top, right, probe_bottom)), dtype=np.uint8)
     # Dark strokes (ignoring light gray shading > 185)
     dark = strip.min(axis=2) < 175
@@ -399,6 +406,8 @@ def boost_red_ink(image: Image.Image) -> Image.Image:
     an otherwise monochrome/grayscale scan.
     """
     src = image if image.mode == "RGB" else image.convert("RGB")
+    import numpy as np
+
     rgb = np.asarray(src, dtype=np.int16)
     red = rgb[:, :, 0]
     green = rgb[:, :, 1]

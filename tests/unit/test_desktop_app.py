@@ -302,3 +302,137 @@ def test_splash_modal_lifecycle_and_duplicate_instance_routing(monkeypatch: Any)
     finally:
         if added:
             sys.path.remove(desktop_str)
+
+
+def test_unblock_scoped_to_meipass_and_uses_marker(tmp_path: Path, monkeypatch: Any) -> None:
+    """Ensure unblock never walks parent dirs outside _internal and skips via marker (#75)."""
+    if sys.platform != "win32":
+        return
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_marker_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        install_dir = tmp_path / "downloads_like"
+        internal_dir = install_dir / "_internal"
+        unrelated_dir = install_dir / "unrelated_folder"
+        internal_dir.mkdir(parents=True)
+        unrelated_dir.mkdir(parents=True)
+
+        exe_path = install_dir / "JeffAutomation.exe"
+        exe_path.write_bytes(b"MZ")
+        internal_dll = internal_dir / "Python.Runtime.dll"
+        internal_dll.write_bytes(b"MZ")
+        unrelated_dll = unrelated_dir / "OtherApp.dll"
+        unrelated_dll.write_bytes(b"MZ")
+
+        for f in (exe_path, internal_dll, unrelated_dll):
+            with open(f"{f}:Zone.Identifier", "w", encoding="ascii") as fh:
+                fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+
+        marker = tmp_path / "data" / "config" / "unblock-marker.txt"
+        monkeypatch.setattr(mod.sys, "frozen", True, raising=False)
+        monkeypatch.setattr(mod.sys, "_MEIPASS", str(internal_dir), raising=False)
+        monkeypatch.setattr(mod.sys, "executable", str(exe_path))
+
+        removed_first = mod.unblock_windows_zone_identifiers(marker_path=marker)
+        assert removed_first == 2
+        assert not Path(f"{exe_path}:Zone.Identifier").exists()
+        assert not Path(f"{internal_dll}:Zone.Identifier").exists()
+        # Unrelated sibling folder MUST NOT be walked or modified
+        assert Path(f"{unrelated_dll}:Zone.Identifier").exists()
+        assert marker.is_file()
+
+        # Re-stamp internal DLL; marker match skips walk on repeat launch
+        with open(f"{internal_dll}:Zone.Identifier", "w", encoding="ascii") as fh:
+            fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        assert mod.unblock_windows_zone_identifiers(marker_path=marker) == 0
+        assert Path(f"{internal_dll}:Zone.Identifier").exists()
+    finally:
+        if added:
+            sys.path.remove(desktop_str)
+
+
+def test_wait_for_hub_ready_uses_in_process_server_flag() -> None:
+    """Verify wait_for_hub_ready avoids loopback HTTP polling when server passed (#75)."""
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_ready_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class FakeServer:
+            def __init__(self, started: bool) -> None:
+                self.started = started
+
+        class DeadThread:
+            def is_alive(self) -> bool:
+                return False
+
+        assert mod.wait_for_hub_ready(timeout_seconds=1.0, server=FakeServer(True)) is True
+        assert (
+            mod.wait_for_hub_ready(
+                timeout_seconds=1.0, server=FakeServer(False), server_thread=DeadThread()
+            )
+            is False
+        )
+    finally:
+        if added:
+            sys.path.remove(desktop_str)
+
+
+def test_startup_timer_flushes_and_rotates_pii_free_log(tmp_path: Path) -> None:
+    """Verify StartupTimer records phase timings cleanly without PII and rotates (#75)."""
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_timer_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        log_path = tmp_path / "logs" / "startup-timings.log"
+        timer = mod.StartupTimer(log_path=log_path)
+        timer.mark("mutex")
+        timer.mark("hub_ready")
+        timer.flush(app_version="1.0.15")
+        timer.flush(app_version="1.0.15")  # idempotent
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        assert "v=1.0.15" in lines[0]
+        assert "mutex=" in lines[0]
+        assert "hub_ready=" in lines[0]
+
+        # Force rotation above cap
+        log_path.write_text("x" * (mod._STARTUP_LOG_MAX_BYTES + 10), encoding="utf-8")
+        timer2 = mod.StartupTimer(log_path=log_path)
+        timer2.mark("window_loaded")
+        timer2.flush(app_version="1.0.15")
+        assert log_path.with_suffix(".log.1").exists()
+        assert "window_loaded=" in log_path.read_text(encoding="utf-8")
+    finally:
+        if added:
+            sys.path.remove(desktop_str)

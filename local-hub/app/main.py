@@ -53,6 +53,11 @@ _ALLOWED_ASSET_ROOTS = frozenset({"cases", "receipts"})
 _ALLOWED_ASSET_SUFFIXES = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 )
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
 
 
 def is_trusted_origin(origin: str | None) -> bool:
@@ -322,9 +327,15 @@ def create_hub_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # Immediate 24h stale-session purge on startup + periodic 30-min sweeper
-        store.purge_stale_items()
         _ensure_queue_worker_started()
+
+        async def _initial_stale_purge() -> None:
+            try:
+                result = await asyncio.to_thread(store.purge_stale_items)
+                if any(result.values()):
+                    await ws_manager.broadcast("queue_updated", _build_queue_payload())
+            except Exception:
+                pass
 
         async def _periodic_sweeper() -> None:
             while True:
@@ -345,6 +356,7 @@ def create_hub_app(
                         pass
                 await asyncio.sleep(15)
 
+        initial_purge_task = asyncio.create_task(_initial_stale_purge())
         sweeper_task = asyncio.create_task(_periodic_sweeper())
         # Only run live background polling against a real HTTP worker (never hijack test mocks)
         health_task = (
@@ -367,6 +379,7 @@ def create_hub_app(
         try:
             yield
         finally:
+            initial_purge_task.cancel()
             sweeper_task.cancel()
             if health_task is not None:
                 health_task.cancel()
@@ -515,7 +528,11 @@ def create_hub_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Missing X-Jeff-Client header on browser mutation"},
             )
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            for k, v in _NO_STORE_HEADERS.items():
+                response.headers[k] = v
+        return response
 
     def _build_reconciliations() -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -921,7 +938,11 @@ def create_hub_app(
         if resolved is None:
             raise HTTPException(status_code=404, detail="Asset not found")
         media_type, _ = mimetypes.guess_type(resolved.name)
-        return FileResponse(resolved, media_type=media_type or "application/octet-stream")
+        return FileResponse(
+            resolved,
+            media_type=media_type or "application/octet-stream",
+            headers=_NO_STORE_HEADERS,
+        )
 
     @app.get("/api/config/officer-profile", dependencies=[Depends(verify_local_token)])
     async def get_officer_profile() -> dict[str, Any]:
