@@ -157,6 +157,7 @@ def main() -> int:
     controller = DesktopLifecycleController(
         purge_callback=store.purge_all_session,
         shutdown_server_callback=_shutdown_server,
+        stop_jobs_callback=getattr(hub_app.state, "cancel_active_jobs", None),
     )
     hub_app.state.on_focus_window = controller.show_window
     hub_app.state.window_controller = controller

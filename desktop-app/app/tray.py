@@ -79,9 +79,11 @@ class DesktopLifecycleController:
         self,
         purge_callback: Callable[[], int],
         shutdown_server_callback: Callable[[], None],
+        stop_jobs_callback: Callable[[], None] | None = None,
     ) -> None:
         self._purge_callback = purge_callback
         self._shutdown_server_callback = shutdown_server_callback
+        self._stop_jobs_callback = stop_jobs_callback
         self.allow_exit: bool = False
         self.window_hidden: bool = False
         self.is_maximized: bool = False
@@ -281,10 +283,14 @@ class DesktopLifecycleController:
         self._shutdown_server_callback()
 
     def end_shift_and_quit(self) -> int:
-        """Wipe all ephemeral local shift files, stop tray, destroy window, and exit hub."""
-        removed = self._purge_callback()
-        self.purged_on_exit = True
+        """Stop server/active jobs, wipe ephemeral local shift files, stop tray, and destroy."""
         self.allow_exit = True
+        if self._stop_jobs_callback is not None:
+            try:
+                self._stop_jobs_callback()
+            except Exception:
+                pass
+        self._shutdown_server_callback()
         if self._tray_icon is not None and hasattr(self._tray_icon, "stop"):
             try:
                 self._tray_icon.stop()
@@ -295,7 +301,8 @@ class DesktopLifecycleController:
                 self._window.destroy()
             except Exception:
                 pass
-        self._shutdown_server_callback()
+        removed = self._purge_callback()
+        self.purged_on_exit = True
         return removed
 
 

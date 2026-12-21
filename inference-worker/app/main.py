@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.formparsers import MultiPartParser
 
 from shared.schemas import DocumentKind
 from shared.version import APP_VERSION, normalize_version, parse_semver
@@ -29,6 +30,10 @@ from .extractor import PageExtractor, VisionClientProtocol
 from .monitor import build_monitor_router
 from .ollama_client import OllamaVisionClient, capture_ollama_telemetry
 from .page_logger import PageActivityLogger
+
+# Keep all multipart uploads strictly in RAM (prevent >1 MB PII spills to %TEMP%) (#51)
+MultiPartParser.spool_max_size = 0
+MAX_UPLOAD_BODY_BYTES = 25 * 1024 * 1024
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -151,6 +156,17 @@ def create_worker_app(
         lifespan=lifespan,
     )
     app.state.page_logger = logger
+
+    @app.middleware("http")
+    async def enforce_max_upload_size(request: Request, call_next: Any) -> Any:
+        if request.method in {"POST", "PUT"}:
+            cl = request.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > MAX_UPLOAD_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Upload payload exceeds 25 MB RAM limit"},
+                )
+        return await call_next(request)
 
     def require_bearer_auth(
         request: Request,

@@ -756,113 +756,122 @@ class IngestionPipeline:
         meta_per_page: list[tuple[int, int]] = []
         total_files = max(1, len(files))
 
-        for file_idx, (filename, raw_bytes) in enumerate(files):
-            doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-            safe_name = Path(filename or "upload.pdf").name
-            if on_progress:
-                await on_progress(
-                    case_id,
-                    f"Rendering {safe_name} ({file_idx + 1} of {total_files})...",
-                    0.08 + 0.12 * (file_idx / total_files),
-                )
-            await asyncio.to_thread(
-                self._store.save_asset_bytes,
-                f"cases/{case_id}/pdfs/{doc_id}_{safe_name}",
-                raw_bytes,
-            )
-            pages = await asyncio.to_thread(
-                render_pdf_pages_with_text, raw_bytes, safe_name, dpi=self._dpi
-            )
-            page_urls: list[str] = []
-            page_records: list[dict[str, Any]] = []
-            for pg_idx, (img, text_lines) in enumerate(pages):
-                rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
-                _, vlm_bytes = await asyncio.to_thread(self._prepare_case_page_sync, img, rel_img)
-                page_urls.append(f"/api/assets/{rel_img}")
-                hint = detect_kind_from_text_layer(text_lines)
-                if worker_online:
-                    job_idx = len(vlm_jobs)
-                    vlm_jobs.append((job_idx, f"{safe_name} p.{pg_idx + 1}", vlm_bytes, hint))
-                    meta_per_page.append((file_idx, pg_idx))
-                page_records.append({
-                    "doc_id": doc_id,
-                    "safe_name": safe_name,
-                    "pg_idx": pg_idx,
-                    "img": img,
-                    "text_lines": text_lines,
-                    "kind": hint or _guess_kind_offline(safe_name, pg_idx, len(pages)),
-                    "fields": {},
-                })
-            rendered_files.append({
-                "doc_id": doc_id,
-                "safe_name": safe_name,
-                "page_urls": page_urls,
-                "pages": page_records,
-            })
-
-        # Step 2: Run 2-page concurrent VLM extraction on 4080 worker
-        if worker_online and vlm_jobs:
-            total_pages = max(1, len(vlm_jobs))
-            if on_progress:
-                await on_progress(
-                    case_id,
-                    f"Extracting {total_pages} page(s) on server...",
-                    0.22,
-                )
-
-            async def _on_pg_done(done_count: int, label: str) -> None:
+        try:
+            for file_idx, (filename, raw_bytes) in enumerate(files):
+                doc_id = f"doc-{uuid.uuid4().hex[:8]}"
+                safe_name = Path(filename or "upload.pdf").name
                 if on_progress:
                     await on_progress(
                         case_id,
-                        f"Extracted {label} ({done_count} of {total_pages})...",
-                        0.22 + 0.68 * (done_count / total_pages),
+                        f"Rendering {safe_name} ({file_idx + 1} of {total_files})...",
+                        0.08 + 0.12 * (file_idx / total_files),
+                    )
+                await asyncio.to_thread(
+                    self._store.save_asset_bytes,
+                    f"cases/{case_id}/pdfs/{doc_id}_{safe_name}",
+                    raw_bytes,
+                )
+                pages = await asyncio.to_thread(
+                    render_pdf_pages_with_text, raw_bytes, safe_name, dpi=self._dpi
+                )
+                page_urls: list[str] = []
+                page_records: list[dict[str, Any]] = []
+                for pg_idx, (img, text_lines) in enumerate(pages):
+                    rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
+                    _, vlm_bytes = await asyncio.to_thread(
+                        self._prepare_case_page_sync, img, rel_img
+                    )
+                    page_urls.append(f"/api/assets/{rel_img}")
+                    hint = detect_kind_from_text_layer(text_lines)
+                    if worker_online:
+                        job_idx = len(vlm_jobs)
+                        vlm_jobs.append((job_idx, f"{safe_name} p.{pg_idx + 1}", vlm_bytes, hint))
+                        meta_per_page.append((file_idx, pg_idx))
+                    page_records.append({
+                        "doc_id": doc_id,
+                        "safe_name": safe_name,
+                        "pg_idx": pg_idx,
+                        "img": img,
+                        "text_lines": text_lines,
+                        "kind": hint or _guess_kind_offline(safe_name, pg_idx, len(pages)),
+                        "fields": {},
+                    })
+                rendered_files.append({
+                    "doc_id": doc_id,
+                    "safe_name": safe_name,
+                    "page_urls": page_urls,
+                    "pages": page_records,
+                })
+
+            # Step 2: Run 2-page concurrent VLM extraction on 4080 worker
+            if worker_online and vlm_jobs:
+                total_pages = max(1, len(vlm_jobs))
+                if on_progress:
+                    await on_progress(
+                        case_id,
+                        f"Extracting {total_pages} page(s) on server...",
+                        0.22,
                     )
 
-            extracted = await self._extract_prepared_pages_concurrent(
-                vlm_jobs, _on_pg_done, job_id=case_id
-            )
-            for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
-                rendered_files[f_idx]["pages"][pg_idx]["kind"] = kind
-                rendered_files[f_idx]["pages"][pg_idx]["fields"] = fields
+                async def _on_pg_done(done_count: int, label: str) -> None:
+                    if on_progress:
+                        await on_progress(
+                            case_id,
+                            f"Extracted {label} ({done_count} of {total_pages})...",
+                            0.22 + 0.68 * (done_count / total_pages),
+                        )
 
-        page_results: list[
-            tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
-        ] = []
-        documents: list[DocumentArtifact] = []
-        for f_info in rendered_files:
-            pages_list = f_info["pages"]
-            doc_kind: DocumentKind = pages_list[0]["kind"] if pages_list else "Unknown"
-            documents.append(
-                DocumentArtifact(
-                    document_id=f_info["doc_id"],
-                    filename=f_info["safe_name"],
-                    kind=doc_kind,
-                    page_count=len(pages_list),
-                    page_image_urls=f_info["page_urls"],
+                extracted = await self._extract_prepared_pages_concurrent(
+                    vlm_jobs, _on_pg_done, job_id=case_id
                 )
-            )
-            for pr in pages_list:
-                page_results.append(
-                    (
-                        pr["doc_id"],
-                        pr["safe_name"],
-                        pr["pg_idx"],
-                        pr["img"],
-                        pr["text_lines"],
-                        pr["kind"],
-                        pr["fields"],
+                for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
+                    rendered_files[f_idx]["pages"][pg_idx]["kind"] = kind
+                    rendered_files[f_idx]["pages"][pg_idx]["fields"] = fields
+
+            page_results: list[
+                tuple[
+                    str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]
+                ]
+            ] = []
+            documents: list[DocumentArtifact] = []
+            for f_info in rendered_files:
+                pages_list = f_info["pages"]
+                doc_kind: DocumentKind = pages_list[0]["kind"] if pages_list else "Unknown"
+                documents.append(
+                    DocumentArtifact(
+                        document_id=f_info["doc_id"],
+                        filename=f_info["safe_name"],
+                        kind=doc_kind,
+                        page_count=len(pages_list),
+                        page_image_urls=f_info["page_urls"],
                     )
                 )
+                for pr in pages_list:
+                    page_results.append(
+                        (
+                            pr["doc_id"],
+                            pr["safe_name"],
+                            pr["pg_idx"],
+                            pr["img"],
+                            pr["text_lines"],
+                            pr["kind"],
+                            pr["fields"],
+                        )
+                    )
 
-        if on_progress:
-            await on_progress(case_id, "Preparing field crops & validation...", 0.94)
-        return await asyncio.to_thread(
-            self._finalize_single_case_sync,
-            case_id,
-            worker_online,
-            documents,
-            page_results,
-        )
+            if on_progress:
+                await on_progress(case_id, "Preparing field crops & validation...", 0.94)
+            return await asyncio.to_thread(
+                self._finalize_single_case_sync,
+                case_id,
+                worker_online,
+                documents,
+                page_results,
+            )
+        except BaseException:
+            # Never leave orphaned citizen PII files on disk on failure/cancellation (#52)
+            self._store.wipe_case(case_id)
+            raise
 
     def _finalize_bulk_batch_sync(
         self,
@@ -876,7 +885,7 @@ class IngestionPipeline:
         # Track Stage A cases created in this batch (and existing open Stage A cases) for grouping
         stage_a_by_vin: dict[str, InspectionCase] = {}
         stage_a_by_owner: dict[str, InspectionCase] = {}
-        for existing in self._store.cases.values():
+        for existing in self._store.list_cases_snapshot():
             if existing.stage == "stage_a" and existing.stage_a:
                 if existing.stage_a.vin:
                     stage_a_by_vin[normalize_vin(existing.stage_a.vin).normalized] = existing

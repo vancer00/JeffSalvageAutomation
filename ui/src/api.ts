@@ -40,7 +40,9 @@ export function assetUrl(relativeOrApiPath: string): string {
 }
 
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${getHubOrigin()}${path}`, init);
+  const headers = new Headers(init?.headers ?? {});
+  headers.set("X-Jeff-Client", "1");
+  const res = await fetch(`${getHubOrigin()}${path}`, { ...init, headers });
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(`Hub API ${res.status}: ${detail}`);
@@ -258,7 +260,10 @@ export async function startDesktopWindowDrag(): Promise<void> {
       // Fall back to HTTP below
     }
   }
-  await fetch(`${getHubOrigin()}/api/window/start-drag`, { method: "POST" }).catch(() => {});
+  await fetch(`${getHubOrigin()}/api/window/start-drag`, {
+    method: "POST",
+    headers: { "X-Jeff-Client": "1" }
+  }).catch(() => {});
 }
 
 export async function startDesktopWindowResize(edge: string): Promise<void> {
@@ -272,7 +277,8 @@ export async function startDesktopWindowResize(edge: string): Promise<void> {
     }
   }
   await fetch(`${getHubOrigin()}/api/window/start-resize?edge=${encodeURIComponent(edge)}`, {
-    method: "POST"
+    method: "POST",
+    headers: { "X-Jeff-Client": "1" }
   }).catch(() => {});
 }
 

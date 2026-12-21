@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import mimetypes
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import (
     Depends,
@@ -45,20 +47,25 @@ from .store import EphemeralSessionStore
 from .updater import UpdateManager, UpdateTransportProtocol
 from .wol import send_wol_packet
 
-_ALLOWED_ORIGIN_PREFIXES = (
-    "http://127.0.0.1",
-    "http://localhost",
-    "chrome-extension://",
-    "extension://",
-    "edge-extension://",
+_TRUSTED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MASKED_TOKEN_SENTINEL = "__MASKED__"
+_ALLOWED_ASSET_ROOTS = frozenset({"cases", "receipts"})
+_ALLOWED_ASSET_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 )
 
 
 def is_trusted_origin(origin: str | None) -> bool:
-    """Allow native clients (no Origin), localhost, and Chrome/Edge extensions only."""
+    """Allow native clients, exact loopback origins, and browser extensions only (#51)."""
     if not origin:
         return True
-    return any(origin.startswith(prefix) for prefix in _ALLOWED_ORIGIN_PREFIXES)
+    parsed = urlparse(origin.strip())
+    scheme = parsed.scheme.lower()
+    if scheme in {"chrome-extension", "edge-extension", "extension"}:
+        return bool(parsed.netloc)
+    if scheme == "http" and parsed.hostname in _TRUSTED_LOOPBACK_HOSTS:
+        return True
+    return False
 
 
 class ConnectionManager:
@@ -159,6 +166,7 @@ def create_hub_app(
     job_queue: asyncio.Queue[str] = asyncio.Queue()
     extraction_jobs: dict[str, _QueuedExtractionJob] = {}
     queue_worker_task: asyncio.Task[None] | None = None
+    active_job_task: asyncio.Task[None] | None = None
     session_generation = 0
 
     def _serialize_extraction_queue() -> list[dict[str, Any]]:
@@ -184,6 +192,8 @@ def create_hub_app(
         await _on_progress(job.job_id, job.step, job.progress, active=True)
 
         async def _on_job_progress(_cid: str, step: str, progress: float) -> None:
+            if job.generation != session_generation:
+                return
             job.step = step
             job.progress = progress
             await _on_progress(job.job_id, step, progress, active=True)
@@ -263,25 +273,32 @@ def create_hub_app(
             )
 
     async def _extraction_queue_worker() -> None:
+        nonlocal active_job_task
         while True:
             job_id = await job_queue.get()
             try:
                 job = extraction_jobs.get(job_id)
                 if job is None or job.generation != session_generation:
                     continue
+                active_job_task = asyncio.create_task(_run_queued_job(job))
                 try:
-                    await _run_queued_job(job)
+                    await active_job_task
                 except asyncio.CancelledError:
-                    raise
+                    if job.generation == session_generation:
+                        raise
                 except Exception as exc:
-                    await ws_manager.broadcast(
-                        "extraction_job_failed",
-                        {
-                            "job_id": job.job_id,
-                            "error": f"Extraction failed ({', '.join(job.filenames[:2])}): {exc}",
-                        },
-                    )
+                    if job.generation == session_generation:
+                        await ws_manager.broadcast(
+                            "extraction_job_failed",
+                            {
+                                "job_id": job.job_id,
+                                "error": (
+                                    f"Extraction failed ({', '.join(job.filenames[:2])}): {exc}"
+                                ),
+                            },
+                        )
                 finally:
+                    active_job_task = None
                     job.payloads = []
                     extraction_jobs.pop(job_id, None)
                     await ws_manager.broadcast(
@@ -302,9 +319,12 @@ def create_hub_app(
         async def _periodic_sweeper() -> None:
             while True:
                 await asyncio.sleep(1800)
-                result = store.purge_stale_items()
-                if any(result.values()):
-                    await ws_manager.broadcast("queue_updated", _build_queue_payload())
+                try:
+                    result = await asyncio.to_thread(store.purge_stale_items)
+                    if any(result.values()):
+                        await ws_manager.broadcast("queue_updated", _build_queue_payload())
+                except Exception:
+                    continue
 
         async def _server_health_monitor() -> None:
             while True:
@@ -356,7 +376,10 @@ def create_hub_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^(http://127\.0\.0\.1(:\d+)?|http://localhost(:\d+)?|chrome-extension://.*|edge-extension://.*)$",
+        allow_origin_regex=(
+            r"^(http://127\.0\.0\.1(:\d+)?|http://localhost(:\d+)?"
+            r"|chrome-extension://.+|edge-extension://.+|extension://.+)$"
+        ),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -384,6 +407,34 @@ def create_hub_app(
     )
     app.state.updater = updater
 
+    def _cancel_active_jobs_sync() -> None:
+        nonlocal session_generation
+        session_generation += 1
+        for jid in list(extraction_jobs.keys()):
+            extraction_jobs[jid].payloads = []
+            if extraction_jobs[jid].status == "queued":
+                extraction_jobs.pop(jid, None)
+        if active_job_task is not None and not active_job_task.done():
+            try:
+                active_job_task.get_loop().call_soon_threadsafe(active_job_task.cancel)
+            except Exception:
+                pass
+
+    def verify_local_token(
+        x_hub_token: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> None:
+        if not require_token:
+            return
+        provided = x_hub_token or token or ""
+        if not hmac.compare_digest(provided, store.local_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing X-Hub-Token",
+            )
+
+    app.state.cancel_active_jobs = _cancel_active_jobs_sync
+
     @app.post("/api/window/focus")
     async def focus_window() -> dict[str, bool]:
         cb = app.state.on_focus_window
@@ -392,7 +443,7 @@ def create_hub_app(
             return {"focused": True}
         return {"focused": False}
 
-    @app.post("/api/window/minimize")
+    @app.post("/api/window/minimize", dependencies=[Depends(verify_local_token)])
     async def minimize_window() -> dict[str, bool]:
         ctrl = app.state.window_controller
         if ctrl is not None and hasattr(ctrl, "minimize_window"):
@@ -400,7 +451,7 @@ def create_hub_app(
             return {"ok": True}
         return {"ok": False}
 
-    @app.post("/api/window/toggle-maximize")
+    @app.post("/api/window/toggle-maximize", dependencies=[Depends(verify_local_token)])
     async def toggle_maximize_window() -> dict[str, Any]:
         ctrl = app.state.window_controller
         if ctrl is not None and hasattr(ctrl, "toggle_maximize_window"):
@@ -408,7 +459,7 @@ def create_hub_app(
             return {"ok": True, "maximized": maximized}
         return {"ok": False, "maximized": False}
 
-    @app.post("/api/window/close")
+    @app.post("/api/window/close", dependencies=[Depends(verify_local_token)])
     async def close_window() -> dict[str, bool]:
         ctrl = app.state.window_controller
         if ctrl is not None and hasattr(ctrl, "handle_window_closing"):
@@ -416,20 +467,20 @@ def create_hub_app(
             return {"ok": True}
         return {"ok": False}
 
-    @app.get("/api/window/state")
+    @app.get("/api/window/state", dependencies=[Depends(verify_local_token)])
     async def get_window_state() -> dict[str, Any]:
         ctrl = app.state.window_controller
         maximized = bool(getattr(ctrl, "is_maximized", False)) if ctrl is not None else False
         return {"desktop_controls": ctrl is not None, "maximized": maximized}
 
-    @app.post("/api/window/start-drag")
+    @app.post("/api/window/start-drag", dependencies=[Depends(verify_local_token)])
     async def start_window_drag() -> dict[str, bool]:
         ctrl = app.state.window_controller
         if ctrl is not None and hasattr(ctrl, "start_native_drag"):
             return {"ok": bool(ctrl.start_native_drag())}
         return {"ok": False}
 
-    @app.post("/api/window/start-resize")
+    @app.post("/api/window/start-resize", dependencies=[Depends(verify_local_token)])
     async def start_window_resize(edge: str = Query(default="se")) -> dict[str, bool]:
         ctrl = app.state.window_controller
         if ctrl is not None and hasattr(ctrl, "start_native_resize"):
@@ -444,20 +495,17 @@ def create_hub_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Untrusted Origin blocked by Local Hub"},
             )
-        return await call_next(request)
-
-    def verify_local_token(
-        x_hub_token: str | None = Header(default=None),
-        token: str | None = Query(default=None),
-    ) -> None:
-        if not require_token:
-            return
-        provided = x_hub_token or token or ""
-        if not hmac.compare_digest(provided, store.local_token):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-Hub-Token",
+        # Require custom header on browser-originated mutations to force CORS preflight (CSRF guard)
+        if (
+            origin
+            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.headers.get("x-jeff-client") != "1"
+        ):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Missing X-Jeff-Client header on browser mutation"},
             )
+        return await call_next(request)
 
     def _build_reconciliations() -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -476,18 +524,27 @@ def create_hub_app(
             "reconciliations": _build_reconciliations(),
         }
 
-    def _build_full_state() -> dict[str, Any]:
-        return {
+    def _public_hub_config(cfg: HubConfig | None = None) -> dict[str, Any]:
+        c = cfg if cfg is not None else store.load_hub_config()
+        dumped = c.model_dump(mode="json")
+        if dumped.get("worker_auth_token"):
+            dumped["worker_auth_token"] = _MASKED_TOKEN_SENTINEL
+        return dumped
+
+    def _build_full_state(*, include_local_token: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             **_build_queue_payload(),
             "app_version": APP_VERSION,
             "update_status": updater.status.to_dict(),
             "extraction_queue": _serialize_extraction_queue(),
             "gpu_status": pipeline.gpu_status,
             "officer_profile": store.load_officer_profile().model_dump(mode="json"),
-            "hub_config": store.load_hub_config().model_dump(mode="json"),
+            "hub_config": _public_hub_config(),
             "portal_mappings": store.load_portal_mappings(),
-            "local_token": store.local_token,
         }
+        if include_local_token:
+            payload["local_token"] = store.local_token
+        return payload
 
     async def _on_gpu_status(new_status: GpuStatus) -> None:
         await ws_manager.broadcast("gpu_status_changed", {"gpu_status": new_status})
@@ -540,7 +597,7 @@ def create_hub_app(
 
     @app.get("/api/state", dependencies=[Depends(verify_local_token)])
     async def get_state() -> dict[str, Any]:
-        return _build_full_state()
+        return _build_full_state(include_local_token=require_token)
 
     async def _enqueue_files(
         files: list[UploadFile], mode: Literal["single", "batch"]
@@ -799,11 +856,18 @@ def create_hub_app(
 
     @app.post("/api/session/purge", dependencies=[Depends(verify_local_token)])
     async def purge_session() -> dict[str, Any]:
-        nonlocal session_generation
+        nonlocal session_generation, active_job_task
         session_generation += 1
-        for jid in [jid for jid, job in extraction_jobs.items() if job.status == "queued"]:
+        for jid in list(extraction_jobs.keys()):
             extraction_jobs[jid].payloads = []
-            extraction_jobs.pop(jid, None)
+            if extraction_jobs[jid].status == "queued":
+                extraction_jobs.pop(jid, None)
+        if active_job_task is not None and not active_job_task.done():
+            active_job_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(active_job_task), timeout=2.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
         removed = await asyncio.to_thread(store.purge_all_session)
         await ws_manager.broadcast(
             "extraction_queue_updated",
@@ -813,12 +877,20 @@ def create_hub_app(
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
         return {"purged": True, "removed_count": removed}
 
-    @app.get("/api/assets/{asset_path:path}")
+    @app.get("/api/assets/{asset_path:path}", dependencies=[Depends(verify_local_token)])
     async def get_asset(asset_path: str) -> FileResponse:
+        parts = Path(asset_path).parts
+        if (
+            not parts
+            or parts[0] not in _ALLOWED_ASSET_ROOTS
+            or Path(asset_path).suffix.lower() not in _ALLOWED_ASSET_SUFFIXES
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found")
         resolved = store.resolve_asset_path(asset_path)
         if resolved is None:
             raise HTTPException(status_code=404, detail="Asset not found")
-        return FileResponse(resolved, media_type="image/png")
+        media_type, _ = mimetypes.guess_type(resolved.name)
+        return FileResponse(resolved, media_type=media_type or "application/octet-stream")
 
     @app.get("/api/config/officer-profile", dependencies=[Depends(verify_local_token)])
     async def get_officer_profile() -> dict[str, Any]:
@@ -832,19 +904,23 @@ def create_hub_app(
 
     @app.get("/api/config/hub", dependencies=[Depends(verify_local_token)])
     async def get_hub_config() -> dict[str, Any]:
-        return store.load_hub_config().model_dump(mode="json")
+        return _public_hub_config()
 
     @app.put("/api/config/hub", dependencies=[Depends(verify_local_token)])
     async def put_hub_config(cfg: HubConfig) -> dict[str, Any]:
         prev = store.load_hub_config()
-        saved = store.save_hub_config(cfg).model_dump(mode="json")
-        await ws_manager.broadcast("hub_config_updated", {"hub_config": saved})
+        effective = cfg
+        if cfg.worker_auth_token == _MASKED_TOKEN_SENTINEL:
+            effective = cfg.model_copy(update={"worker_auth_token": prev.worker_auth_token})
+        saved_model = store.save_hub_config(effective)
+        saved_public = _public_hub_config(saved_model)
+        await ws_manager.broadcast("hub_config_updated", {"hub_config": saved_public})
         if (
-            prev.worker_url != cfg.worker_url
-            or prev.worker_auth_token != cfg.worker_auth_token
+            prev.worker_url != effective.worker_url
+            or prev.worker_auth_token != effective.worker_auth_token
         ):
             await pipeline.probe_worker_status(_on_gpu_status)
-        return saved
+        return saved_public
 
     @app.get("/api/config/portal-mappings", dependencies=[Depends(verify_local_token)])
     async def get_portal_mappings() -> dict[str, Any]:
