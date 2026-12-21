@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jeff-automation"
-version = "0.1.0"
+version = "1.0.14"
 description = "100% local Michigan salvage vehicle inspection workflow assistant (TR-13A / TR-13B)."
 readme = "README.md"
 requires-python = ">=3.11"
