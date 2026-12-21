@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 CLASSIFY_PROMPT = """You are a Michigan salvage vehicle inspection document classifier.
-Look at this single scanned page and return ONLY valid JSON with these exact keys:
+Look at this single scanned page and return ONLY valid JSON with these exact keys
+(kind must be one of "TR-13A_P1", "TR-13A_P2", "TR-13A_P3", "TR-13B", "Receipt", "Vehicle_Title", "Unknown";
+confidence must be a number from 0.0 to 1.0):
 {
-  "kind": "TR-13A_P1" | "TR-13A_P2" | "TR-13A_P3" | "TR-13B" | "Receipt" | "Vehicle_Title" | "Unknown",
-  "form_revision": "string (e.g. '08/26', 'old', '4/17', or '')",
-  "confidence": 0.0 to 1.0
+  "kind": "Unknown",
+  "form_revision": "",
+  "confidence": 0.0
 }
 Classification rules:
 - "TR-13A_P1": Michigan Application for Salvage Vehicle Inspection Page 1 (Part 1 & Part 2).
@@ -24,14 +26,16 @@ IMPORTANT:
 - Older TR-13A revisions include a printed Owner Phone Number box; Rev. 08/26 does NOT. Extract "owner_phone" if printed, handwritten in a box, or written in the margin; otherwise "".
 - If a 2-letter US state code is written next to "Current title number:", put it in "title_state"; otherwise "".
 - Do NOT guess missing fields; leave them empty string "".
+- "owner_phone_source" must be one of "form", "margin", or "missing".
+- "failed_previous_inspection" must be true, false, or null.
 Return ONLY valid JSON:
 {
-  "form_revision": "08/26 or old",
+  "form_revision": "08/26",
   "owner_name_and_dln_raw": "",
   "owner_name": "",
   "dln_raw": "",
   "owner_phone": "",
-  "owner_phone_source": "form" | "margin" | "missing",
+  "owner_phone_source": "missing",
   "title_number": "",
   "title_state": "",
   "street": "",
@@ -44,7 +48,7 @@ Return ONLY valid JSON:
   "model": "",
   "vehicle_color": "",
   "dealer_number": "",
-  "failed_previous_inspection": true | false | null,
+  "failed_previous_inspection": null,
   "failed_previous_inspection_date": "",
   "repairs_explanation": ""
 }"""
@@ -91,6 +95,7 @@ CRITICAL DETAILS:
 3. "requires_parts_labeling": true if PARTS LABELING "Yes" is checked, false if "No" is checked or blank.
 4. ONLY populate "parts_labeling" (with keys left_front_fender, right_front_fender, left_front_door, right_front_door, left_rear_door, right_rear_door, trunk_floor_pan, left_rear_quarter, right_rear_quarter, front_bumper, rear_bumper, hood, deck_lid_tailgate, pickup_cargo_box) if "requires_parts_labeling" is true; if false return "parts_labeling": {}.
 5. Copy handwritten dates verbatim (e.g. "MM/DD/YY"); do NOT swap month/day.
+6. "vehicle_passed" must be true, false, or null.
 Return ONLY valid JSON:
 {
   "control_number": "",
@@ -116,7 +121,7 @@ Return ONLY valid JSON:
   "records_inspection_date": "",
   "records_inspection_duration_min": null,
   "svi_number": "",
-  "vehicle_passed": true | false | null,
+  "vehicle_passed": null,
   "physical_inspection_date": "",
   "physical_inspection_duration_min": null,
   "inspection_street": "",

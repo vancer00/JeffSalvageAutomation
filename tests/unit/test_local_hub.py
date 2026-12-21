@@ -472,3 +472,57 @@ def test_non_blocking_multi_vehicle_extraction_queue(tmp_path: Path) -> None:
         assert final_state["extraction_queue"] == []
         assert len(final_state["cases"]) == 2
         assert final_state["active_case_id"] == final_state["cases"][0]["case_id"]
+
+
+def test_ingestion_coerces_malformed_worker_payloads_safely(tmp_path: Path) -> None:
+    """Malformed worker dicts/nulls/string bools must not crash ingestion or wipe cases (#55)."""
+    _, _, main_mod = _load_hub_modules()
+
+    class QuirkyWorker:
+        async def check_health(self) -> bool:
+            return True
+
+        async def extract_page(
+            self, _img_bytes: bytes, kind_hint: DocumentKind | None = None
+        ) -> dict[str, Any]:
+            return {
+                "kind": "TR-13B",
+                "fields": {
+                    "control_number": 540999,
+                    "public_vin": "1HGCM82633A004352",
+                    "public_vin_plate_missing_checked": "false",
+                    "requires_parts_labeling": "yes",
+                    "vehicle_passed": "false",
+                    "records_inspection_duration_min": "15.0",
+                    "physical_inspection_duration_min": True,
+                    "inspection_address": {"street": "100 Main", "city": None, "state": None},
+                    "parts_labeling_items": [
+                        {"key": "part_hood", "label": None, "observed_number": 12345},
+                        "bad-item",
+                    ],
+                },
+            }
+
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "quirky_hub",
+        worker_client=QuirkyWorker(),
+        render_dpi=72,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/cases/upload",
+            files=[("files", ("tr13b.pdf", _make_pdf_bytes("B"), "application/pdf"))],
+        )
+        assert resp.status_code == 200
+        sb = resp.json()["stage_b"]
+        assert sb["control_number"] == "540999"
+        assert sb["public_vin_plate_missing_checked"] is False
+        assert sb["requires_parts_labeling"] is True
+        assert sb["vehicle_passed"] is False
+        assert sb["records_inspection_duration_min"] == 15
+        assert sb["physical_inspection_duration_min"] is None
+        assert sb["inspection_address"]["city"] == ""
+        assert sb["inspection_address"]["state"] == "MI"
+        assert len(sb["parts_labeling_items"]) == 14
+        by_key = {p["key"]: p for p in sb["parts_labeling_items"]}
+        assert by_key["hood"]["observed_number"] == "12345"

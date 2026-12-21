@@ -266,3 +266,122 @@ def test_worker_defaults_qwen3vl_4b_instruct_and_handles_nondict_parts_and_jpeg(
     )
     assert resp.status_code == 200
     assert resp.json()["fields"]["parts_labeling_items"] == []
+
+
+def test_adversarial_vlm_coercion_and_json_parser() -> None:
+    """Verify string booleans, null cells, 15.0 floats, part_* keys & <think> JSON (#55)."""
+    cfg_mod, main_mod = _load_worker_modules()
+    ollama_mod = importlib.import_module("inference_worker_pkg.ollama_client")
+
+    # <think> block with JSON-like braces must not fool raw_decode
+    parsed, failed = ollama_mod.parse_model_json_with_status(
+        '<think>{"draft": true}</think>\nHere is the result: {"kind": "TR-13B"} (note: {ok})'
+    )
+    assert failed is False
+    assert parsed == {"kind": "TR-13B"}
+
+    # TR-13B with string "false", "no", 15.0, "10.0 min", part_hood key, null text
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
+    mock = MockVisionClient(
+        [
+            {
+                "control_number": "540888",
+                "public_vin": "1HGCM82633A004352",
+                "public_vin_plate_missing_checked": "false",
+                "requires_parts_labeling": "yes",
+                "parts_labeling": {"part_hood": "MI-991", "Left Front Fender": None},
+                "vehicle_passed": "no",
+                "records_inspection_duration_min": 15.0,
+                "physical_inspection_duration_min": "10.0 min",
+                "comments": None,
+            },
+            # TR-13A P1 with "Michigan" title_state, null owner_phone, "false" failed_prev
+            {
+                "owner_name": "Jane Doe",
+                "dln_raw": "D123456789012",
+                "owner_phone": None,
+                "title_state": "Michigan",
+                "vin": "1HGCM82633A004352",
+                "failed_previous_inspection": "false",
+            },
+            # TR-13A P2 with non-dict entry and null cells
+            {
+                "major_parts": [
+                    "bad-row",
+                    {"part_name": "Hood", "year": 2020, "make": None, "vin_or_id": None},
+                ]
+            },
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    r_b = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("b.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13B"},
+    )
+    assert r_b.status_code == 200
+    fb = r_b.json()["fields"]
+    assert fb["public_vin_plate_missing_checked"] is False
+    assert fb["has_public_vin_plate"] is True
+    assert fb["requires_parts_labeling"] is True
+    assert fb["vehicle_passed"] is False
+    assert fb["records_inspection_duration_min"] == 15
+    assert fb["physical_inspection_duration_min"] == 10
+    assert fb["comments"] == ""
+    by_key = {p["key"]: p for p in fb["parts_labeling_items"]}
+    assert by_key["hood"]["observed_number"] == "MI-991"
+    assert by_key["left_front_fender"]["observed_number"] == ""
+
+    r_a1 = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("a1.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13A_P1"},
+    )
+    assert r_a1.status_code == 200
+    fa1 = r_a1.json()["fields"]
+    assert fa1["title_state"] == "MI"
+    assert fa1["owner_phone"] == ""
+    assert fa1["failed_previous_inspection"] is False
+    assert fa1["has_dln"] is True
+    assert fa1["applicant_dln"] == "D123456789012"
+
+    r_a2 = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("a2.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13A_P2"},
+    )
+    assert r_a2.status_code == 200
+    mp = r_a2.json()["fields"]["major_parts"]
+    assert len(mp) == 1
+    assert mp[0]["part_name"] == "Hood"
+    assert mp[0]["year"] == "2020"
+    assert mp[0]["make"] == ""
+
+
+def test_ollama_client_guards_null_message_payload() -> None:
+    """Ensure {"message": null} never crashes OllamaVisionClient.generate_json (#55)."""
+    import asyncio
+
+    import httpx
+
+    cfg_mod, _ = _load_worker_modules()
+    ollama_mod = importlib.import_module("inference_worker_pkg.ollama_client")
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": None})
+
+    client_obj = ollama_mod.OllamaVisionClient(cfg_mod.WorkerSettings(auth_token="t"))
+    client_obj._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def _run() -> dict[str, Any]:
+        try:
+            return await client_obj.generate_json("test", [b"png"])
+        finally:
+            await client_obj.aclose()
+
+    assert asyncio.run(_run()) == {}

@@ -15,7 +15,8 @@ import httpx
 
 from .config import WorkerSettings
 
-_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_JSON_DECODER = json.JSONDecoder()
 
 
 @dataclass
@@ -60,7 +61,7 @@ def capture_ollama_telemetry() -> Iterator[OllamaTelemetry]:
 
 def parse_model_json_with_status(raw_text: str) -> tuple[dict[str, Any], bool]:
     """Parse JSON returned by the vision model, returning (dict, parse_failed)."""
-    cleaned = (raw_text or "").strip()
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text or "").strip()
     if not cleaned:
         return {}, True
     if cleaned.startswith("```"):
@@ -72,16 +73,18 @@ def parse_model_json_with_status(raw_text: str) -> tuple[dict[str, Any], bool]:
             return parsed, False
         return {}, True
     except json.JSONDecodeError:
-        match = _JSON_BLOCK_RE.search(cleaned)
-        if match:
+        pos = 0
+        while True:
+            idx = cleaned.find("{", pos)
+            if idx < 0:
+                return {}, True
             try:
-                parsed = json.loads(match.group(0))
+                parsed, _end = _JSON_DECODER.raw_decode(cleaned, idx)
                 if isinstance(parsed, dict):
                     return parsed, False
-                return {}, True
             except json.JSONDecodeError:
-                return {}, True
-        return {}, True
+                pass
+            pos = idx + 1
 
 
 def parse_model_json(raw_text: str) -> dict[str, Any]:
@@ -176,7 +179,10 @@ class OllamaVisionClient:
         )
         resp.raise_for_status()
         data = resp.json()
-        content = data.get("message", {}).get("content", "")
+        msg = data.get("message") if isinstance(data, dict) else None
+        content = msg.get("content", "") if isinstance(msg, dict) else ""
+        if not isinstance(content, str):
+            content = ""
         parsed, parse_failed = parse_model_json_with_status(content)
         acc = _active_telemetry.get()
         if acc is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import Any, Protocol
 
@@ -40,13 +41,80 @@ class VisionClientProtocol(Protocol):
     async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]: ...
 
 
+_TRUE_STRINGS: frozenset[str] = frozenset(
+    {"true", "yes", "y", "1", "checked", "x", "on", "pass", "passed"}
+)
+_FALSE_STRINGS: frozenset[str] = frozenset(
+    {"false", "no", "n", "0", "unchecked", "off", "fail", "failed"}
+)
+_NULL_STRINGS: frozenset[str] = frozenset({"", "null", "none", "n/a", "na", "unknown"})
+
+
+def _as_str(val: Any) -> str:
+    """Convert VLM scalar values safely to trimmed strings without turning None into 'None'."""
+    if val is None or isinstance(val, (bool, list, dict)):
+        return ""
+    return str(val).strip()
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    """Coerce VLM boolean responses safely (so 'false'/'no'/'0' never evaluate True)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(float(val)) else default
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in _TRUE_STRINGS:
+            return True
+        if norm in _FALSE_STRINGS or norm in _NULL_STRINGS:
+            return False
+    return default
+
+
+def _parse_optional_bool(val: Any) -> bool | None:
+    """Coerce tri-state VLM booleans (true/false/null) without inverting strings."""
+    if val is None or isinstance(val, (list, dict)):
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            return None
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in _NULL_STRINGS:
+            return None
+        if norm in _TRUE_STRINGS:
+            return True
+        if norm in _FALSE_STRINGS:
+            return False
+    return None
+
+
 def _safe_int(val: Any) -> int | None:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
         return None
     if isinstance(val, int):
         return val
-    digits = re.sub(r"\D", "", str(val))
-    return int(digits) if digits else None
+    if isinstance(val, float):
+        return int(round(val)) if math.isfinite(val) else None
+    match = re.search(r"-?\d+(?:\.\d+)?", str(val).strip())
+    if not match:
+        return None
+    try:
+        num = float(match.group(0))
+        return int(round(num)) if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _normalize_part_key(raw_key: Any) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", _as_str(raw_key).lower()).strip("_")
+    if cleaned.startswith("part_"):
+        cleaned = cleaned[5:]
+    return cleaned
 
 
 def _crop_from_template(
@@ -77,13 +145,23 @@ class PageExtractor:
     async def classify_page(self, image_bytes: bytes) -> dict[str, Any]:
         """Classify a single rendered PDF page buffer without writing anything to disk."""
         raw = await self._vision.generate_json(prompts.CLASSIFY_PROMPT, [image_bytes])
-        kind = str(raw.get("kind", "Unknown"))
+        kind = _as_str(raw.get("kind")) or "Unknown"
         if kind not in _VALID_KINDS:
             kind = "Unknown"
-        confidence = float(raw.get("confidence", 0.0) or 0.0)
+        raw_conf = raw.get("confidence", 0.0)
+        try:
+            confidence = (
+                float(raw_conf)
+                if raw_conf not in (None, "") and not isinstance(raw_conf, bool)
+                else 0.0
+            )
+            if not math.isfinite(confidence):
+                confidence = 0.0
+        except (TypeError, ValueError):
+            confidence = 0.0
         return {
             "kind": kind,
-            "form_revision": str(raw.get("form_revision", "") or ""),
+            "form_revision": _as_str(raw.get("form_revision")),
             "confidence": max(0.0, min(1.0, confidence)),
         }
 
@@ -115,7 +193,7 @@ class PageExtractor:
             fields = await self._postprocess_tr13a_p1(_get_image(), raw, pass2_fields)
         elif kind == "TR-13A_P2":
             raw = await self._vision.generate_json(prompts.TR13A_P2_PROMPT, [image_bytes])
-            fields = {"major_parts": raw.get("major_parts") or []}
+            fields = self._postprocess_tr13a_p2(raw)
         elif kind == "TR-13A_P3":
             raw = await self._vision.generate_json(prompts.TR13A_P3_PROMPT, [image_bytes])
             fields = await self._postprocess_tr13a_p3(_get_image(), raw, pass2_fields)
@@ -190,15 +268,34 @@ class PageExtractor:
                 return parsed2.iso_date, True
         return raw_date, True
 
+    def _postprocess_tr13a_p2(self, raw: dict[str, Any]) -> dict[str, Any]:
+        raw_parts = raw.get("major_parts")
+        rows: list[dict[str, str]] = []
+        if isinstance(raw_parts, list):
+            for row in raw_parts:
+                if not isinstance(row, dict):
+                    continue
+                cleaned_row = {
+                    "part_name": _as_str(row.get("part_name")),
+                    "year": _as_str(row.get("year")),
+                    "make": _as_str(row.get("make")),
+                    "vin_or_id": _as_str(row.get("vin_or_id")),
+                    "source_and_address": _as_str(row.get("source_and_address")),
+                    "date_acquired": _as_str(row.get("date_acquired")),
+                }
+                if any(cleaned_row.values()):
+                    rows.append(cleaned_row)
+        return {"major_parts": rows}
+
     async def _postprocess_tr13a_p1(
         self,
         image: Image.Image,
         raw: dict[str, Any],
         pass2_fields: list[str],
     ) -> dict[str, Any]:
-        combined_raw = str(raw.get("owner_name_and_dln_raw", "") or "").strip()
-        fallback_owner = str(raw.get("owner_name", "") or "").strip()
-        fallback_dln = str(raw.get("dln_raw", "") or "").strip()
+        combined_raw = _as_str(raw.get("owner_name_and_dln_raw"))
+        fallback_owner = _as_str(raw.get("owner_name"))
+        fallback_dln = _as_str(raw.get("dln_raw"))
 
         if combined_raw:
             split = split_owner_and_dln(combined_raw)
@@ -213,47 +310,57 @@ class PageExtractor:
                 dln_state = split.dln_state
                 applicant_dln = split.dln_number
         else:
-            split = split_owner_and_dln(f"{fallback_owner} {fallback_dln}".strip())
+            split = (
+                split_owner_and_dln(fallback_owner)
+                if fallback_owner
+                else split_owner_and_dln("")
+            )
             owner_name = split.owner_name or fallback_owner
-            has_dln = split.has_dln
-            dln_state = split.dln_state
-            applicant_dln = split.dln_number
+            if not split.has_dln and fallback_dln:
+                dln_parsed = parse_dln_box(fallback_dln)
+                has_dln = dln_parsed.has_dln
+                dln_state = dln_parsed.dln_state
+                applicant_dln = dln_parsed.dln_number
+            else:
+                has_dln = split.has_dln
+                dln_state = split.dln_state
+                applicant_dln = split.dln_number
 
         ownership = classify_ownership(owner_name)
         name_parts = (
             split_person_name(owner_name) if ownership.ownership_type == "Individual" else None
         )
         addr = parse_address(
-            street_raw=str(raw.get("street", "") or ""),
-            city_raw=str(raw.get("city", "") or ""),
-            state_raw=str(raw.get("state", "") or ""),
-            zip_raw=str(raw.get("zip_code", "") or ""),
+            street_raw=_as_str(raw.get("street")),
+            city_raw=_as_str(raw.get("city")),
+            state_raw=_as_str(raw.get("state")),
+            zip_raw=_as_str(raw.get("zip_code")),
             default_state="MI",
         )
 
-        year = str(raw.get("year", "") or "").strip()
-        make = str(raw.get("make", "") or "").strip()
+        year = _as_str(raw.get("year"))
+        make = _as_str(raw.get("make"))
         vin, did_p2 = await self._reread_vin_crop(
-            image, "tr13a_0826", 0, "vin", str(raw.get("vin", "") or ""), year, make
+            image, "tr13a_0826", 0, "vin", _as_str(raw.get("vin")), year, make
         )
         if did_p2:
             pass2_fields.append("vin")
 
-        phone_raw = str(raw.get("owner_phone", "") or "").strip()
+        phone_raw = _as_str(raw.get("owner_phone"))
         phone_fmt = format_us_phone(phone_raw) if phone_raw else ""
-        phone_src = str(raw.get("owner_phone_source", "") or "")
+        phone_src = _as_str(raw.get("owner_phone_source"))
         if phone_src not in {"form", "margin", "manual", "missing"}:
             phone_src = "form" if phone_fmt else "missing"
 
-        title_number = str(raw.get("title_number", "") or "").strip()
-        title_state_raw = str(raw.get("title_state", "") or "").strip().upper()
+        title_number = _as_str(raw.get("title_number"))
+        title_state_raw = normalize_us_state(_as_str(raw.get("title_state")))
         if not title_state_raw and title_number:
             m_st = re.match(r"^([A-Z]{2})[\s\-:#]+([A-Z0-9-]+)$", title_number.upper())
             if m_st and m_st.group(1) in US_STATE_CODES:
                 title_state_raw = m_st.group(1)
 
         return {
-            "form_revision": str(raw.get("form_revision", "08/26") or "08/26"),
+            "form_revision": _as_str(raw.get("form_revision")) or "08/26",
             "owner_name": owner_name,
             "owner_first_name": name_parts.first_name if name_parts else "",
             "owner_middle_name": name_parts.middle_name if name_parts else "",
@@ -266,21 +373,21 @@ class PageExtractor:
             "vin": vin,
             "year": year,
             "make": make,
-            "model": str(raw.get("model", "") or "").strip(),
-            "vehicle_color": str(raw.get("vehicle_color", "") or "").strip(),
-            "dealer_number": str(raw.get("dealer_number", "") or "").strip(),
+            "model": _as_str(raw.get("model")),
+            "vehicle_color": _as_str(raw.get("vehicle_color")),
+            "dealer_number": _as_str(raw.get("dealer_number")),
             "title_number": title_number,
             "title_state": title_state_raw or "MI",
             "title_state_inferred": not bool(title_state_raw),
             "has_dln": has_dln,
             "dln_state": dln_state or "MI",
             "applicant_dln": applicant_dln,
-            "mi_dln": applicant_dln if (dln_state or "MI") == "MI" else "",
-            "failed_previous_inspection": raw.get("failed_previous_inspection"),
-            "failed_previous_inspection_date": str(
-                raw.get("failed_previous_inspection_date", "") or ""
-            ).strip(),
-            "tr13a_repairs_explanation": str(raw.get("repairs_explanation", "") or "").strip(),
+            "mi_dln": applicant_dln if (has_dln and (dln_state or "MI") == "MI") else "",
+            "failed_previous_inspection": _parse_optional_bool(
+                raw.get("failed_previous_inspection")
+            ),
+            "failed_previous_inspection_date": _as_str(raw.get("failed_previous_inspection_date")),
+            "tr13a_repairs_explanation": _as_str(raw.get("repairs_explanation")),
             "bboxes": raw.get("bboxes") if isinstance(raw.get("bboxes"), dict) else {},
         }
 
@@ -295,38 +402,38 @@ class PageExtractor:
             "tr13a_0826",
             2,
             "mechanic_page3_vin",
-            str(raw.get("mechanic_page3_vin", "") or ""),
-            str(raw.get("year", "") or ""),
-            str(raw.get("make", "") or ""),
+            _as_str(raw.get("mechanic_page3_vin")),
+            _as_str(raw.get("year")),
+            _as_str(raw.get("make")),
         )
         if did_p2:
             pass2_fields.append("mechanic_page3_vin")
 
+        raw_mechs = raw.get("mechanics")
         mechanics = []
-        for m in raw.get("mechanics") or []:
-            if not isinstance(m, dict):
-                continue
-            if any(str(m.get(k, "") or "").strip() for k in ("printed_name", "certificate_number")):
-                exp_raw = str(m.get("expiration_date", "") or "").strip()
-                exp_parsed = parse_us_date(exp_raw) if exp_raw else None
-                mechanics.append(
-                    {
-                        "printed_name": str(m.get("printed_name", "") or "").strip(),
-                        "certificate_number": str(m.get("certificate_number", "") or "").strip(),
-                        "expiration_date": (
-                            exp_parsed.iso_date if exp_parsed and exp_parsed.valid else exp_raw
-                        ),
-                        "repair_facility_number": str(
-                            m.get("repair_facility_number", "") or ""
-                        ).strip(),
-                    }
-                )
+        if isinstance(raw_mechs, list):
+            for m in raw_mechs:
+                if not isinstance(m, dict):
+                    continue
+                p_name = _as_str(m.get("printed_name"))
+                c_num = _as_str(m.get("certificate_number"))
+                if p_name or c_num:
+                    exp_raw = _as_str(m.get("expiration_date"))
+                    exp_parsed = parse_us_date(exp_raw) if exp_raw else None
+                    mechanics.append(
+                        {
+                            "printed_name": p_name,
+                            "certificate_number": c_num,
+                            "expiration_date": (
+                                exp_parsed.iso_date if exp_parsed and exp_parsed.valid else exp_raw
+                            ),
+                            "repair_facility_number": _as_str(m.get("repair_facility_number")),
+                        }
+                    )
         return {
             "mechanic_page3_vin": p3_vin,
             "mechanics": mechanics,
-            "tr13a_part4_repairs_inspected": str(
-                raw.get("part4_repairs_inspected", "") or ""
-            ).strip(),
+            "tr13a_part4_repairs_inspected": _as_str(raw.get("part4_repairs_inspected")),
         }
 
     async def _postprocess_tr13b(
@@ -336,16 +443,19 @@ class PageExtractor:
         pass2_fields: list[str],
     ) -> dict[str, Any]:
         # Pass-2 red-ink enhanced Control Number verification if empty or non-numeric
-        ctrl = re.sub(r"\s+", "", str(raw.get("control_number", "") or ""))
+        ctrl = re.sub(r"\s+", "", _as_str(raw.get("control_number")))
         if not ctrl or not re.fullmatch(r"\d{4,10}", ctrl):
             raw_crop, enhanced_crop = _crop_from_template(image, "tr13b_0417", 0, "control_number")
             ctrl_images = [enhanced_crop, raw_crop] if enhanced_crop else [raw_crop]
             reread = await self._vision.generate_json(
                 prompts.PASS2_CONTROL_NUMBER_PROMPT, ctrl_images
             )
-            cand = re.sub(r"\s+", "", str(reread.get("value", "") or ""))
-            if cand:
-                ctrl = cand
+            cand_raw = _as_str(reread.get("value")) if isinstance(reread, dict) else ""
+            cand_digits = re.sub(r"\D", "", cand_raw)
+            if re.fullmatch(r"\d{4,10}", cand_digits):
+                ctrl = cand_digits
+            elif cand_digits and not re.search(r"\d", ctrl):
+                ctrl = cand_digits
             pass2_fields.append("control_number")
 
         # VIN Pass-2 checks
@@ -397,39 +507,40 @@ class PageExtractor:
             pass2_fields.append("lein_ncic_check_date")
 
         # Name, DLN, Address
-        full_name = str(raw.get("applicant_full_name", "") or "").strip()
+        full_name = _as_str(raw.get("applicant_full_name"))
         name_parts = split_person_name(full_name)
-        dln_parsed = parse_dln_box(str(raw.get("dln_raw", "") or ""), default_state="MI")
+        dln_parsed = parse_dln_box(_as_str(raw.get("dln_raw")), default_state="MI")
         insp_addr = parse_address(
-            street_raw=str(raw.get("inspection_street", "") or ""),
-            city_zip_combined=str(raw.get("inspection_city_zip", "") or ""),
+            street_raw=_as_str(raw.get("inspection_street")),
+            city_zip_combined=_as_str(raw.get("inspection_city_zip")),
             default_state="MI",
         )
 
-        # Inverted Public VIN plate checkbox
-        missing_checked = bool(raw.get("public_vin_plate_missing_checked", False))
+        # Inverted Public VIN plate checkbox (coerce string booleans safely!)
+        missing_checked = _parse_bool(raw.get("public_vin_plate_missing_checked"), default=False)
 
         raw_parts = raw.get("parts_labeling")
-        parts_items = (
-            [
-                {
-                    "key": k,
-                    "label": k.replace("_", " ").title(),
-                    "observed_number": str(v or "").strip(),
-                }
-                for k, v in raw_parts.items()
-            ]
-            if isinstance(raw_parts, dict)
-            else []
-        )
+        parts_items = []
+        if isinstance(raw_parts, dict):
+            for k, v in raw_parts.items():
+                norm_key = _normalize_part_key(k)
+                if not norm_key:
+                    continue
+                parts_items.append(
+                    {
+                        "key": norm_key,
+                        "label": norm_key.replace("_", " ").title(),
+                        "observed_number": _as_str(v),
+                    }
+                )
 
         return {
             "control_number": ctrl,
-            "police_complaint_number": str(raw.get("police_complaint_number", "") or "").strip(),
-            "inspection_fee": str(raw.get("inspection_fee", "") or "").strip(),
-            "owner_name": str(raw.get("owner_name", "") or "").strip(),
-            "dealer_number": str(raw.get("dealer_number", "") or "").strip(),
-            "title_number_and_state": str(raw.get("title_number_and_state", "") or "").strip(),
+            "police_complaint_number": _as_str(raw.get("police_complaint_number")),
+            "inspection_fee": _as_str(raw.get("inspection_fee")),
+            "owner_name": _as_str(raw.get("owner_name")),
+            "dealer_number": _as_str(raw.get("dealer_number")),
+            "title_number_and_state": _as_str(raw.get("title_number_and_state")),
             "applicant_full_name": full_name,
             "applicant_first_name": name_parts.first_name,
             "applicant_middle_name": name_parts.middle_name,
@@ -439,17 +550,19 @@ class PageExtractor:
             "dln_number": dln_parsed.dln_number,
             "public_vin_plate_missing_checked": missing_checked,
             "has_public_vin_plate": not missing_checked,
-            "missing_vin_plate_reason": str(raw.get("missing_vin_plate_reason", "") or "").strip(),
+            "missing_vin_plate_reason": _as_str(raw.get("missing_vin_plate_reason")),
             "public_vin": pub_vin,
-            "engine_number": str(raw.get("engine_number", "") or "").strip(),
-            "unibody_secondary_vin": str(raw.get("unibody_secondary_vin", "") or "").strip(),
-            "frame_secondary_vin": str(raw.get("frame_secondary_vin", "") or "").strip(),
-            "transmission_number": str(raw.get("transmission_number", "") or "").strip(),
+            "engine_number": _as_str(raw.get("engine_number")),
+            "unibody_secondary_vin": _as_str(raw.get("unibody_secondary_vin")),
+            "frame_secondary_vin": _as_str(raw.get("frame_secondary_vin")),
+            "transmission_number": _as_str(raw.get("transmission_number")),
             "federal_cert_label_vin": fed_vin,
             "lein_ncic_check_date": lein_date,
-            "requires_parts_labeling": bool(raw.get("requires_parts_labeling", False)),
+            "requires_parts_labeling": _parse_bool(
+                raw.get("requires_parts_labeling"), default=False
+            ),
             "parts_labeling_items": parts_items,
-            "comments": str(raw.get("comments", "") or "").strip(),
+            "comments": _as_str(raw.get("comments")),
             "records_inspection_date": rec_date,
             "records_inspection_duration_min": _safe_int(
                 raw.get("records_inspection_duration_min")
@@ -459,34 +572,39 @@ class PageExtractor:
                 raw.get("physical_inspection_duration_min")
             ),
             "inspection_address": insp_addr.model_dump(),
-            "officer_badge_number": str(raw.get("officer_badge_number", "") or "").strip(),
-            "vehicle_passed": raw.get("vehicle_passed"),
-            "svi_number": str(raw.get("svi_number", "") or "").strip(),
+            "officer_badge_number": _as_str(raw.get("officer_badge_number")),
+            "vehicle_passed": _parse_optional_bool(raw.get("vehicle_passed")),
+            "svi_number": _as_str(raw.get("svi_number")),
         }
 
     def _postprocess_receipt(self, raw: dict[str, Any]) -> dict[str, Any]:
-        seller = str(raw.get("seller", "") or "").strip()
+        seller = _as_str(raw.get("seller"))
+        raw_parts = raw.get("parts")
         parts = []
-        for item in raw.get("parts") or []:
-            if not isinstance(item, dict):
-                continue
-            part_name = str(item.get("part_name", "") or "").strip()
-            if part_name:
-                parts.append(
-                    {
-                        "part_name": part_name,
-                        "seller": str(item.get("seller", "") or seller).strip(),
-                        "invoice_or_donor_vin": str(
-                            item.get("invoice_or_donor_vin", "") or ""
-                        ).strip(),
-                    }
-                )
-        donor_vins = [
-            validate_vin(str(v)).normalized
-            for v in (raw.get("donor_vins") or [])
-            if str(v or "").strip()
-        ]
-        phone_raw = str(raw.get("owner_phone", "") or "").strip()
+        if isinstance(raw_parts, list):
+            for item in raw_parts:
+                if not isinstance(item, dict):
+                    continue
+                part_name = _as_str(item.get("part_name"))
+                if part_name:
+                    parts.append(
+                        {
+                            "part_name": part_name,
+                            "seller": _as_str(item.get("seller")) or seller,
+                            "invoice_or_donor_vin": _as_str(item.get("invoice_or_donor_vin")),
+                        }
+                    )
+        raw_vins = raw.get("donor_vins")
+        donor_vins = (
+            [
+                validate_vin(_as_str(v)).normalized
+                for v in raw_vins
+                if _as_str(v)
+            ]
+            if isinstance(raw_vins, list)
+            else []
+        )
+        phone_raw = _as_str(raw.get("owner_phone"))
         return {
             "seller": seller,
             "owner_phone": format_us_phone(phone_raw) if phone_raw else "",
@@ -500,10 +618,10 @@ class PageExtractor:
         raw: dict[str, Any],
         pass2_fields: list[str],
     ) -> dict[str, Any]:
-        vin = validate_vin(str(raw.get("vin", "") or "")).normalized
-        header_raw = str(raw.get("issuing_authority_header", "") or "").strip()
+        vin = validate_vin(_as_str(raw.get("vin"))).normalized
+        header_raw = _as_str(raw.get("issuing_authority_header"))
         header_state = normalize_us_state(header_raw)
-        raw_state = normalize_us_state(str(raw.get("title_state", "") or ""))
+        raw_state = normalize_us_state(_as_str(raw.get("title_state")))
         bboxes = dict(raw.get("bboxes")) if isinstance(raw.get("bboxes"), dict) else {}
 
         # Prefer the explicit top government header over any lower-page address state (#38)
@@ -515,9 +633,9 @@ class PageExtractor:
             p2 = await self._vision.generate_json(
                 prompts.PASS2_TITLE_STATE_PROMPT, [image_to_png_bytes(banner_crop)]
             )
-            p2_header = str(p2.get("issuing_authority_header", "") or "").strip()
-            p2_state = normalize_us_state(p2_header) or normalize_us_state(
-                str(p2.get("title_state", "") or "")
+            p2_header = _as_str(p2.get("issuing_authority_header")) if isinstance(p2, dict) else ""
+            p2_state = normalize_us_state(p2_header) or (
+                normalize_us_state(_as_str(p2.get("title_state"))) if isinstance(p2, dict) else ""
             )
             if p2_state:
                 resolved_state = p2_state
@@ -529,13 +647,13 @@ class PageExtractor:
         return {
             "issuing_authority_header": header_raw,
             "vin": vin,
-            "title_number": str(raw.get("title_number", "") or "").strip(),
+            "title_number": _as_str(raw.get("title_number")),
             "title_state": resolved_state or "MI",
             "title_state_inferred": not bool(resolved_state),
-            "owner_name": str(raw.get("owner_name", "") or "").strip(),
-            "year": str(raw.get("year", "") or "").strip(),
-            "make": str(raw.get("make", "") or "").strip(),
-            "model": str(raw.get("model", "") or "").strip(),
-            "police_complaint_number": str(raw.get("police_complaint_number", "") or "").strip(),
+            "owner_name": _as_str(raw.get("owner_name")),
+            "year": _as_str(raw.get("year")),
+            "make": _as_str(raw.get("make")),
+            "model": _as_str(raw.get("model")),
+            "police_complaint_number": _as_str(raw.get("police_complaint_number")),
             "bboxes": bboxes,
         }

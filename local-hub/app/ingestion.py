@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import math
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -291,6 +293,133 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
     else:
         case.status = "ready"
     return flags
+
+
+def _as_str(val: Any) -> str:
+    if val is None or isinstance(val, (bool, list, dict)):
+        return ""
+    return str(val).strip()
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(float(val)) else default
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in {"true", "yes", "y", "1", "checked", "x", "on", "pass", "passed"}:
+            return True
+        if norm in {
+            "false",
+            "no",
+            "n",
+            "0",
+            "unchecked",
+            "off",
+            "fail",
+            "failed",
+            "",
+            "null",
+            "none",
+        }:
+            return False
+    return default
+
+
+def _parse_optional_bool(val: Any) -> bool | None:
+    if val is None or isinstance(val, (list, dict)):
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(float(val)) else None
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in {"", "null", "none", "n/a", "na", "unknown"}:
+            return None
+        if norm in {"true", "yes", "y", "1", "checked", "x", "on", "pass", "passed"}:
+            return True
+        if norm in {"false", "no", "n", "0", "unchecked", "off", "fail", "failed"}:
+            return False
+    return None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(round(val)) if math.isfinite(val) else None
+    m = re.search(r"-?\d+(?:\.\d+)?", str(val).strip())
+    if not m:
+        return None
+    try:
+        num = float(m.group(0))
+        return int(round(num)) if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _coerce_address(raw: Any) -> AddressData:
+    if not isinstance(raw, dict):
+        return AddressData(state="MI", state_inferred=True)
+    return AddressData(
+        street=_as_str(raw.get("street")),
+        city=_as_str(raw.get("city")),
+        state=_as_str(raw.get("state")) or "MI",
+        zip_code=_as_str(raw.get("zip_code")),
+        unit_type=_as_str(raw.get("unit_type")),
+        unit_number=_as_str(raw.get("unit_number")),
+        address_line_2=_as_str(raw.get("address_line_2")),
+        state_inferred=_parse_bool(raw.get("state_inferred"), default=False),
+    )
+
+
+def _coerce_major_part(raw: dict[str, Any]) -> MajorComponentPartRow:
+    return MajorComponentPartRow(
+        part_name=_as_str(raw.get("part_name")),
+        year=_as_str(raw.get("year")),
+        make=_as_str(raw.get("make")),
+        vin_or_id=_as_str(raw.get("vin_or_id")),
+        source_and_address=_as_str(raw.get("source_and_address")),
+        date_acquired=_as_str(raw.get("date_acquired")),
+    )
+
+
+def _coerce_mechanic(raw: dict[str, Any]) -> MechanicCertification:
+    return MechanicCertification(
+        printed_name=_as_str(raw.get("printed_name")),
+        certificate_number=_as_str(raw.get("certificate_number")),
+        expiration_date=_as_str(raw.get("expiration_date")),
+        repair_facility_number=_as_str(raw.get("repair_facility_number")),
+    )
+
+
+def _coerce_part_labeling_item(raw: dict[str, Any]) -> PartsLabelingItem | None:
+    key = re.sub(r"[^a-z0-9]+", "_", _as_str(raw.get("key")).lower()).strip("_")
+    if key.startswith("part_"):
+        key = key[5:]
+    if not key:
+        return None
+    label = _as_str(raw.get("label")) or key.replace("_", " ").title()
+    return PartsLabelingItem(
+        key=key,
+        label=label,
+        observed_number=_as_str(raw.get("observed_number")),
+        source_receipt_id=_as_str(raw.get("source_receipt_id")),
+    )
+
+
+def _apply_safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        num = float(val)
+        return max(0.0, min(1.0, num)) if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _guess_kind_offline(filename: str, page_index: int, total_pages: int) -> DocumentKind:
@@ -611,21 +740,27 @@ class IngestionPipeline:
         page_index: int = 0,
     ) -> None:
         if kind == "TR-13A_P1":
-            if fields.get("owner_name"):
-                stage_a.owner_name = fields["owner_name"]
+            if _as_str(fields.get("owner_name")):
+                stage_a.owner_name = _as_str(fields["owner_name"])
             for name_attr in ("owner_first_name", "owner_middle_name", "owner_last_name"):
-                if fields.get(name_attr):
-                    setattr(stage_a, name_attr, fields[name_attr])
-            if fields.get("owner_phone"):
-                stage_a.owner_phone = fields["owner_phone"]
-                stage_a.owner_phone_source = fields.get("owner_phone_source", "form")
-            if fields.get("ownership_type"):
-                stage_a.ownership_type = fields["ownership_type"]
-                stage_a.ownership_confidence = float(fields.get("ownership_confidence", 0.0))
-            if fields.get("form_revision"):
-                stage_a.form_revision = fields["form_revision"]
+                if _as_str(fields.get(name_attr)):
+                    setattr(stage_a, name_attr, _as_str(fields[name_attr]))
+            if _as_str(fields.get("owner_phone")):
+                stage_a.owner_phone = _as_str(fields["owner_phone"])
+                src = _as_str(fields.get("owner_phone_source"))
+                stage_a.owner_phone_source = (
+                    src if src in {"form", "margin", "manual", "missing"} else "form"
+                )
+            otype = _as_str(fields.get("ownership_type"))
+            if otype in {"Individual", "Business"}:
+                stage_a.ownership_type = otype
+                stage_a.ownership_confidence = _apply_safe_float(
+                    fields.get("ownership_confidence"), 0.0
+                )
+            if _as_str(fields.get("form_revision")):
+                stage_a.form_revision = _as_str(fields["form_revision"])
             if isinstance(fields.get("owner_address"), dict):
-                stage_a.owner_address = AddressData.model_validate(fields["owner_address"])
+                stage_a.owner_address = _coerce_address(fields["owner_address"])
             for attr in (
                 "vin",
                 "year",
@@ -640,104 +775,131 @@ class IngestionPipeline:
                 "tr13a_repairs_explanation",
                 "failed_previous_inspection_date",
             ):
-                if fields.get(attr):
-                    setattr(stage_a, attr, fields[attr])
+                coerced = _as_str(fields.get(attr))
+                if coerced:
+                    setattr(stage_a, attr, coerced)
             if fields.get("has_dln") is not None:
-                stage_a.has_dln = bool(fields["has_dln"])
-            if fields.get("failed_previous_inspection") is not None:
-                stage_a.failed_previous_inspection = fields["failed_previous_inspection"]
-            if fields.get("title_state") and stage_a.title_state_inferred:
-                stage_a.title_state = fields["title_state"]
-                stage_a.title_state_inferred = bool(fields.get("title_state_inferred", True))
+                stage_a.has_dln = _parse_bool(fields["has_dln"], default=False)
+            failed_prev = _parse_optional_bool(fields.get("failed_previous_inspection"))
+            if failed_prev is not None:
+                stage_a.failed_previous_inspection = failed_prev
+            if _as_str(fields.get("title_state")) and stage_a.title_state_inferred:
+                stage_a.title_state = _as_str(fields["title_state"])
+                stage_a.title_state_inferred = _parse_bool(
+                    fields.get("title_state_inferred"), default=True
+                )
 
         elif kind == "TR-13A_P2":
-            for row in fields.get("major_parts") or []:
-                if isinstance(row, dict) and any(str(v or "").strip() for v in row.values()):
-                    stage_a.tr13a_major_parts.append(MajorComponentPartRow.model_validate(row))
+            raw_parts = fields.get("major_parts")
+            if isinstance(raw_parts, list):
+                for row in raw_parts:
+                    if isinstance(row, dict) and any(_as_str(v) for v in row.values()):
+                        stage_a.tr13a_major_parts.append(_coerce_major_part(row))
 
         elif kind == "TR-13A_P3":
-            if fields.get("mechanic_page3_vin"):
-                stage_a.mechanic_page3_vin = fields["mechanic_page3_vin"]
-            if fields.get("tr13a_part4_repairs_inspected"):
-                stage_a.tr13a_part4_repairs_inspected = fields["tr13a_part4_repairs_inspected"]
-            for mech in fields.get("mechanics") or []:
-                if isinstance(mech, dict):
-                    stage_a.mechanics.append(MechanicCertification.model_validate(mech))
+            if _as_str(fields.get("mechanic_page3_vin")):
+                stage_a.mechanic_page3_vin = _as_str(fields["mechanic_page3_vin"])
+            if _as_str(fields.get("tr13a_part4_repairs_inspected")):
+                stage_a.tr13a_part4_repairs_inspected = _as_str(
+                    fields["tr13a_part4_repairs_inspected"]
+                )
+            raw_mechs = fields.get("mechanics")
+            if isinstance(raw_mechs, list):
+                for mech in raw_mechs:
+                    if isinstance(mech, dict):
+                        stage_a.mechanics.append(_coerce_mechanic(mech))
             if stage_a.mechanics and not stage_a.mechanic_number:
                 stage_a.mechanic_number = stage_a.mechanics[0].certificate_number
 
         elif kind == "Vehicle_Title":
-            if fields.get("vin") and not stage_a.vin:
-                stage_a.vin = fields["vin"]
-            if fields.get("title_number") and not stage_a.title_number:
-                stage_a.title_number = fields["title_number"]
-            if fields.get("title_state") and (page_index == 0 or stage_a.title_state_inferred):
-                stage_a.title_state = fields["title_state"]
-                stage_a.title_state_inferred = bool(fields.get("title_state_inferred", False))
-            if fields.get("owner_name") and not stage_a.owner_name:
-                stage_a.owner_name = fields["owner_name"]
-            if fields.get("police_complaint_number") and not stage_a.police_complaint_number:
-                stage_a.police_complaint_number = str(fields["police_complaint_number"]).strip()
+            if _as_str(fields.get("vin")) and not stage_a.vin:
+                stage_a.vin = _as_str(fields["vin"])
+            if _as_str(fields.get("title_number")) and not stage_a.title_number:
+                stage_a.title_number = _as_str(fields["title_number"])
+            if _as_str(fields.get("title_state")) and (
+                page_index == 0 or stage_a.title_state_inferred
+            ):
+                stage_a.title_state = _as_str(fields["title_state"])
+                stage_a.title_state_inferred = _parse_bool(
+                    fields.get("title_state_inferred"), default=False
+                )
+            if _as_str(fields.get("owner_name")) and not stage_a.owner_name:
+                stage_a.owner_name = _as_str(fields["owner_name"])
+            if (
+                _as_str(fields.get("police_complaint_number"))
+                and not stage_a.police_complaint_number
+            ):
+                stage_a.police_complaint_number = _as_str(fields["police_complaint_number"])
 
         elif kind == "Receipt":
-            for item in fields.get("parts") or []:
-                if isinstance(item, dict):
-                    stage_a.receipt_parts.append(
-                        ReceiptPartItem(
-                            part_name=str(item.get("part_name", "")),
-                            seller=str(item.get("seller", "")),
-                            invoice_or_donor_vin=str(item.get("invoice_or_donor_vin", "")),
-                            source_document_id=doc_id,
-                            source_page_index=page_index,
+            raw_parts = fields.get("parts")
+            if isinstance(raw_parts, list):
+                for item in raw_parts:
+                    if isinstance(item, dict):
+                        stage_a.receipt_parts.append(
+                            ReceiptPartItem(
+                                part_name=_as_str(item.get("part_name")),
+                                seller=_as_str(item.get("seller")),
+                                invoice_or_donor_vin=_as_str(item.get("invoice_or_donor_vin")),
+                                source_document_id=doc_id,
+                                source_page_index=page_index,
+                            )
                         )
-                    )
-            if fields.get("owner_phone") and not stage_a.owner_phone:
-                stage_a.owner_phone = fields["owner_phone"]
+            if _as_str(fields.get("owner_phone")) and not stage_a.owner_phone:
+                stage_a.owner_phone = _as_str(fields["owner_phone"])
                 stage_a.owner_phone_source = "margin"
 
     def _build_stage_b_from_fields(self, fields: dict[str, Any]) -> StageBData:
-        addr_dict = fields.get("inspection_address") or {}
-        parts_raw = fields.get("parts_labeling_items") or []
-        parts_items = [
-            PartsLabelingItem.model_validate(item) for item in parts_raw if isinstance(item, dict)
-        ]
-        missing_checked = bool(fields.get("public_vin_plate_missing_checked", False))
+        addr_dict = fields.get("inspection_address")
+        parts_raw = fields.get("parts_labeling_items")
+        parts_items: list[PartsLabelingItem] = []
+        if isinstance(parts_raw, list):
+            for item in parts_raw:
+                if isinstance(item, dict):
+                    coerced = _coerce_part_labeling_item(item)
+                    if coerced is not None:
+                        parts_items.append(coerced)
+        missing_checked = _parse_bool(fields.get("public_vin_plate_missing_checked"), default=False)
         return StageBData(
-            control_number=str(fields.get("control_number", "")),
-            records_inspection_duration_min=fields.get("records_inspection_duration_min"),
-            records_inspection_date=str(fields.get("records_inspection_date", "")),
-            dealer_number=str(fields.get("dealer_number", "")),
-            physical_inspection_duration_min=fields.get("physical_inspection_duration_min"),
-            physical_inspection_date=str(fields.get("physical_inspection_date", "")),
-            inspection_fee=str(fields.get("inspection_fee", "")),
-            lein_ncic_check_date=str(fields.get("lein_ncic_check_date", "")),
-            inspection_address=AddressData.model_validate(addr_dict)
-            if isinstance(addr_dict, dict) and addr_dict
-            else AddressData(state="MI", state_inferred=True),
-            applicant_full_name=str(fields.get("applicant_full_name", "")),
-            applicant_first_name=str(fields.get("applicant_first_name", "")),
-            applicant_middle_name=str(fields.get("applicant_middle_name", "")),
-            applicant_last_name=str(fields.get("applicant_last_name", "")),
-            has_dln=bool(fields.get("has_dln", True)),
-            dln_state=str(fields.get("dln_state", "MI") or "MI"),
-            dln_number=str(fields.get("dln_number", "")),
+            control_number=_as_str(fields.get("control_number")),
+            records_inspection_duration_min=_safe_int(
+                fields.get("records_inspection_duration_min")
+            ),
+            records_inspection_date=_as_str(fields.get("records_inspection_date")),
+            dealer_number=_as_str(fields.get("dealer_number")),
+            physical_inspection_duration_min=_safe_int(
+                fields.get("physical_inspection_duration_min")
+            ),
+            physical_inspection_date=_as_str(fields.get("physical_inspection_date")),
+            inspection_fee=_as_str(fields.get("inspection_fee")),
+            lein_ncic_check_date=_as_str(fields.get("lein_ncic_check_date")),
+            inspection_address=_coerce_address(addr_dict),
+            applicant_full_name=_as_str(fields.get("applicant_full_name")),
+            applicant_first_name=_as_str(fields.get("applicant_first_name")),
+            applicant_middle_name=_as_str(fields.get("applicant_middle_name")),
+            applicant_last_name=_as_str(fields.get("applicant_last_name")),
+            has_dln=_parse_bool(fields.get("has_dln"), default=True),
+            dln_state=_as_str(fields.get("dln_state")) or "MI",
+            dln_number=_as_str(fields.get("dln_number")),
             public_vin_plate_missing_checked=missing_checked,
-            missing_vin_plate_reason=str(fields.get("missing_vin_plate_reason", "")),
-            public_vin=str(fields.get("public_vin", "")),
-            engine_number=str(fields.get("engine_number", "")),
-            unibody_secondary_vin=str(fields.get("unibody_secondary_vin", "")),
-            frame_secondary_vin=str(fields.get("frame_secondary_vin", "")),
-            transmission_number=str(fields.get("transmission_number", "")),
-            federal_cert_label_vin=str(fields.get("federal_cert_label_vin", "")),
-            requires_parts_labeling=bool(fields.get("requires_parts_labeling", False)),
+            missing_vin_plate_reason=_as_str(fields.get("missing_vin_plate_reason")),
+            public_vin=_as_str(fields.get("public_vin")),
+            engine_number=_as_str(fields.get("engine_number")),
+            unibody_secondary_vin=_as_str(fields.get("unibody_secondary_vin")),
+            frame_secondary_vin=_as_str(fields.get("frame_secondary_vin")),
+            transmission_number=_as_str(fields.get("transmission_number")),
+            federal_cert_label_vin=_as_str(fields.get("federal_cert_label_vin")),
+            requires_parts_labeling=_parse_bool(
+                fields.get("requires_parts_labeling"), default=False
+            ),
             parts_labeling_items=parts_items,
-            comments=str(fields.get("comments", "")),
-            officer_badge_number=str(fields.get("officer_badge_number", "")),
-            vehicle_passed=fields.get("vehicle_passed"),
-            svi_number=str(fields.get("svi_number", "")),
-            police_complaint_number=str(fields.get("police_complaint_number", "")),
-            owner_name=str(fields.get("owner_name", "")),
-            title_number_and_state=str(fields.get("title_number_and_state", "")),
+            comments=_as_str(fields.get("comments")),
+            officer_badge_number=_as_str(fields.get("officer_badge_number")),
+            vehicle_passed=_parse_optional_bool(fields.get("vehicle_passed")),
+            svi_number=_as_str(fields.get("svi_number")),
+            police_complaint_number=_as_str(fields.get("police_complaint_number")),
+            owner_name=_as_str(fields.get("owner_name")),
+            title_number_and_state=_as_str(fields.get("title_number_and_state")),
         )
 
     async def ingest_single_case(
