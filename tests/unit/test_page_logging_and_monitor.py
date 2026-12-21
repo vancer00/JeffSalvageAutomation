@@ -358,3 +358,69 @@ def test_monitor_loopback_guard_and_api_endpoints(tmp_path: Path) -> None:
         assert csv_resp.status_code == 200
         assert "text/csv" in csv_resp.headers["content-type"]
         assert "case-deadbeef" in csv_resp.text
+
+
+def test_monitor_csv_fallback_cold_load_threshold_and_corrupt_image_400(tmp_path: Path) -> None:
+    """Verify CSV-only fallback, 400ms cold-load threshold, and clean HTTP 400 errors (#60)."""
+    cfg_mod, _, _, _, main_mod = _load_worker_modules()
+    log_dir = tmp_path / "csv_logs"
+
+    class DummyVision:
+        async def is_healthy(self) -> bool:
+            return True
+
+        async def get_vram_status(self) -> dict[str, Any]:
+            return {"reachable": True, "loaded": False, "models": []}
+
+        async def generate_json(self, _prompt: str, _images: list[bytes]) -> dict[str, Any]:
+            return {"kind": "TR-13B", "fields": {}}
+
+    app = main_mod.create_worker_app(
+        settings=cfg_mod.WorkerSettings(
+            auth_token="mon-token",
+            page_log_enabled=True,
+            page_log_dir=log_dir,
+            page_log_format="csv",
+        ),
+        vision_client=DummyVision(),
+    )
+    hdr = {"host": "127.0.0.1:47822"}
+    with TestClient(app, client=("127.0.0.1", 54321)) as client:
+        # Log 1 sub-threshold load (150ms) and 1 cold load (650ms) purely in CSV
+        app.state.page_logger.log_page(
+            endpoint="/v1/extract-page",
+            status="ok",
+            http_status=200,
+            duration_ms=500,
+            ollama_load_ms=150,
+            image_bytes=123,
+            model="m",
+            kind="TR-13B",
+            job_id="case-11111111",
+        )
+        app.state.page_logger.log_page(
+            endpoint="/v1/extract-page",
+            status="ok",
+            http_status=200,
+            duration_ms=1200,
+            ollama_load_ms=650,
+            image_bytes=123,
+            model="m",
+            kind="Receipt",
+            job_id="case-22222222",
+        )
+        summ = client.get("/monitor/api/summary?days=1", headers=hdr).json()
+        assert summ["total_pages"] == 2
+        assert summ["cold_load_count"] == 1
+        pages = client.get("/monitor/api/pages", headers=hdr).json()
+        assert pages["total"] == 2
+        assert len(pages["available_dates"]) == 1
+
+        # Corrupt image bytes return clean HTTP 400 (not unhandled 500)
+        bad_img = client.post(
+            "/v1/extract-page",
+            headers={"Authorization": "Bearer mon-token"},
+            files={"file": ("corrupt.png", b"not-an-image", "image/png")},
+            data={"kind_hint": "TR-13B"},
+        )
+        assert bad_img.status_code == 400

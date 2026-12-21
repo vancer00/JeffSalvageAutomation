@@ -162,8 +162,11 @@ class PageActivityLogger:
                 except ValueError:
                     continue
                 if file_day < cutoff:
-                    path.unlink(missing_ok=True)
-                    removed += 1
+                    try:
+                        path.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        continue
         except OSError:
             pass
         self._last_pruned_date = today

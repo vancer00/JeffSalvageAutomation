@@ -9,6 +9,7 @@ Hard privacy invariants:
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import re
@@ -18,8 +19,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
+from PIL import UnidentifiedImageError
 from starlette.formparsers import MultiPartParser
 
 from shared.schemas import DocumentKind
@@ -273,6 +276,26 @@ def create_worker_app(
             with capture_ollama_telemetry() as tel:
                 result = await extractor.classify_page(raw_bytes)
             return result
+        except asyncio.CancelledError:
+            page_status = "error"
+            http_code = 499
+            err_type = "CancelledError"
+            raise
+        except UnidentifiedImageError:
+            page_status = "error"
+            http_code = 400
+            err_type = "UnidentifiedImageError"
+            raise HTTPException(status_code=400, detail="Unsupported or corrupt image") from None
+        except httpx.TimeoutException:
+            page_status = "error"
+            http_code = 504
+            err_type = "TimeoutException"
+            raise HTTPException(status_code=504, detail="Local Ollama timed out") from None
+        except httpx.HTTPError:
+            page_status = "error"
+            http_code = 502
+            err_type = "OllamaHTTPError"
+            raise HTTPException(status_code=502, detail="Local Ollama request failed") from None
         except HTTPException as exc:
             page_status = "error"
             http_code = exc.status_code
@@ -282,7 +305,9 @@ def create_worker_app(
             page_status = "error"
             http_code = 500
             err_type = type(exc).__name__
-            raise
+            raise HTTPException(
+                status_code=500, detail=f"Internal worker error ({err_type})"
+            ) from None
         finally:
             in_flight_pages = max(0, in_flight_pages - 1)
             logger.log_page(
@@ -337,6 +362,26 @@ def create_worker_app(
             with capture_ollama_telemetry() as tel:
                 result = await extractor.extract_page(raw_bytes, kind_hint=kind_hint)
             return result
+        except asyncio.CancelledError:
+            page_status = "error"
+            http_code = 499
+            err_type = "CancelledError"
+            raise
+        except UnidentifiedImageError:
+            page_status = "error"
+            http_code = 400
+            err_type = "UnidentifiedImageError"
+            raise HTTPException(status_code=400, detail="Unsupported or corrupt image") from None
+        except httpx.TimeoutException:
+            page_status = "error"
+            http_code = 504
+            err_type = "TimeoutException"
+            raise HTTPException(status_code=504, detail="Local Ollama timed out") from None
+        except httpx.HTTPError:
+            page_status = "error"
+            http_code = 502
+            err_type = "OllamaHTTPError"
+            raise HTTPException(status_code=502, detail="Local Ollama request failed") from None
         except HTTPException as exc:
             page_status = "error"
             http_code = exc.status_code
@@ -346,7 +391,9 @@ def create_worker_app(
             page_status = "error"
             http_code = 500
             err_type = type(exc).__name__
-            raise
+            raise HTTPException(
+                status_code=500, detail=f"Internal worker error ({err_type})"
+            ) from None
         finally:
             in_flight_pages = max(0, in_flight_pages - 1)
             cls_info = result.get("classification") if isinstance(result, dict) else None

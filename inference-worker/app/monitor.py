@@ -9,6 +9,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -28,8 +29,10 @@ from shared.version import APP_VERSION
 from .config import WorkerSettings
 from .page_logger import PAGE_CSV_COLUMNS
 
+COLD_LOAD_THRESHOLD_MS = 400
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_PAGES_FILE_RE = re.compile(r"^pages-(\d{4}-\d{2}-\d{2})\.jsonl$")
+_PAGES_FILE_RE = re.compile(r"^pages-(\d{4}-\d{2}-\d{2})\.(?:jsonl|csv)$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 _LOOPBACK_HOST_HEADERS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", ""})
 
@@ -120,6 +123,62 @@ def read_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def read_csv_records(path: Path) -> list[dict[str, Any]]:
+    """Fallback reader for WORKER_LOG_FORMAT=csv deployments."""
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                if not row:
+                    continue
+                p2_raw = str(row.get("pass2_rereads") or "").strip()
+                conf_raw = str(row.get("classification_confidence") or "").strip()
+                try:
+                    conf_val: float | None = float(conf_raw) if conf_raw else None
+                except ValueError:
+                    conf_val = None
+                out.append(
+                    {
+                        "timestamp": row.get("timestamp", ""),
+                        "endpoint": row.get("endpoint", ""),
+                        "job_id": row.get("job_id", ""),
+                        "status": row.get("status", ""),
+                        "http_status": int(row.get("http_status") or 0),
+                        "kind": row.get("kind", ""),
+                        "kind_hint": row.get("kind_hint", ""),
+                        "classification_confidence": conf_val,
+                        "pass2_rereads": [x for x in p2_raw.split(";") if x] if p2_raw else [],
+                        "duration_ms": int(row.get("duration_ms") or 0),
+                        "slow_page": str(row.get("slow_page") or "").lower() == "true",
+                        "ollama_calls": int(row.get("ollama_calls") or 0),
+                        "ollama_load_ms": int(row.get("ollama_load_ms") or 0),
+                        "ollama_eval_ms": int(row.get("ollama_eval_ms") or 0),
+                        "prompt_tokens": int(row.get("prompt_tokens") or 0),
+                        "eval_tokens": int(row.get("eval_tokens") or 0),
+                        "json_parse_failed": (
+                            str(row.get("json_parse_failed") or "").lower() == "true"
+                        ),
+                        "image_bytes": int(row.get("image_bytes") or 0),
+                        "model": row.get("model", ""),
+                        "error_type": row.get("error_type", ""),
+                    }
+                )
+    except (OSError, ValueError):
+        return []
+    return out
+
+
+def read_page_records(log_dir: Path, date_str: str) -> list[dict[str, Any]]:
+    """Read page logs for a day, preferring JSONL and falling back to CSV."""
+    jsonl_path = log_dir / f"pages-{date_str}.jsonl"
+    if jsonl_path.is_file():
+        return read_jsonl_records(jsonl_path)
+    return read_csv_records(log_dir / f"pages-{date_str}.csv")
+
+
 def compute_summary(
     log_dir: Path,
     *,
@@ -133,7 +192,7 @@ def compute_summary(
     records: list[dict[str, Any]] = []
     dates_with_data: list[str] = []
     for d_str in date_strs:
-        day_rows = read_jsonl_records(log_dir / f"pages-{d_str}.jsonl")
+        day_rows = read_page_records(log_dir, d_str)
         if day_rows:
             dates_with_data.append(d_str)
             records.extend(day_rows)
@@ -156,7 +215,7 @@ def compute_summary(
             unique_jobs.add(jid)
         dur = int(rec.get("duration_ms") or 0)
         durations.append(dur)
-        if int(rec.get("ollama_load_ms") or 0) > 0:
+        if int(rec.get("ollama_load_ms") or 0) >= COLD_LOAD_THRESHOLD_MS:
             cold_loads += 1
         p2 = rec.get("pass2_rereads")
         if isinstance(p2, list) and len(p2) > 0:
@@ -390,7 +449,7 @@ MONITOR_HTML = """<!doctype html>
     </select>
     <input
       type="text" id="flt-job" placeholder="Filter job_id..."
-      oninput="refreshPagesAndEvents()" style="width:130px"
+      oninput="debouncedRefreshPages()" style="width:130px"
     />
   </div>
 </div>
@@ -417,8 +476,13 @@ MONITOR_HTML = """<!doctype html>
 </div>
 
 <script>
+const COLD_LOAD_THRESHOLD_MS = 400;
 let selectedDays = 1;
 let currentLogDir = "";
+let isRefreshing = false;
+let pagesSeq = 0;
+let jobFilterTimer = null;
+let lastKnownToday = "";
 
 function todayLocalIso() {
   const d = new Date();
@@ -455,35 +519,44 @@ function setDays(d) {
 }
 
 async function refreshStatus() {
-  const r = await fetch("/monitor/api/status");
-  if (!r.ok) return;
-  const st = await r.json();
-  currentLogDir = st.log_dir || "";
-  document.getElementById("meta-model").textContent = `${st.model} (keep_alive ${st.keep_alive})`;
-  document.getElementById("meta-uptime").textContent = fmtUptime(st.uptime_seconds || 0);
-  document.getElementById("meta-logdir").textContent = currentLogDir || "(disabled)";
-
   const pSt = document.getElementById("pill-status");
-  pSt.textContent = st.ollama_reachable ? `Online v${st.version}` : "Ollama Unreachable";
-  pSt.className = "pill " + (st.ollama_reachable ? "ok" : "err");
+  try {
+    const r = await fetch("/monitor/api/status");
+    if (!r.ok) {
+      pSt.textContent = "Worker Offline";
+      pSt.className = "pill err";
+      return;
+    }
+    const st = await r.json();
+    currentLogDir = st.log_dir || "";
+    document.getElementById("meta-model").textContent = `${st.model} (keep_alive ${st.keep_alive})`;
+    document.getElementById("meta-uptime").textContent = fmtUptime(st.uptime_seconds || 0);
+    document.getElementById("meta-logdir").textContent = currentLogDir || "(disabled)";
 
-  const pInf = document.getElementById("pill-inflight");
-  const inf = st.in_flight_pages || 0;
-  pInf.textContent = inf > 0 ? `${inf} extracting...` : "0 active";
-  pInf.className = "pill " + (inf > 0 ? "warn" : "info");
+    pSt.textContent = st.ollama_reachable ? `Online v${st.version}` : "Ollama Unreachable";
+    pSt.className = "pill " + (st.ollama_reachable ? "ok" : "err");
 
-  const pVram = document.getElementById("pill-vram");
-  const v = st.vram || {};
-  if (!v.reachable) {
-    pVram.textContent = "VRAM: Unknown";
-    pVram.className = "pill err";
-  } else if (v.loaded && v.models && v.models.length) {
-    const m = v.models[0];
-    pVram.textContent = `VRAM Loaded (${m.size_vram_mb} MB)`;
-    pVram.className = "pill warn";
-  } else {
-    pVram.textContent = "VRAM Idle (Unloaded)";
-    pVram.className = "pill ok";
+    const pInf = document.getElementById("pill-inflight");
+    const inf = st.in_flight_pages || 0;
+    pInf.textContent = inf > 0 ? `${inf} extracting...` : "0 active";
+    pInf.className = "pill " + (inf > 0 ? "warn" : "info");
+
+    const pVram = document.getElementById("pill-vram");
+    const v = st.vram || {};
+    if (!v.reachable) {
+      pVram.textContent = "VRAM: Unknown";
+      pVram.className = "pill err";
+    } else if (v.loaded && v.models && v.models.length) {
+      const m = v.models[0];
+      pVram.textContent = `VRAM Loaded (${m.size_vram_mb} MB)`;
+      pVram.className = "pill warn";
+    } else {
+      pVram.textContent = "VRAM Idle (Unloaded)";
+      pVram.className = "pill ok";
+    }
+  } catch {
+    pSt.textContent = "Worker Offline";
+    pSt.className = "pill err";
   }
 }
 
@@ -509,7 +582,16 @@ async function refreshSummary() {
     : "No pages logged in window";
 }
 
+function debouncedRefreshPages() {
+  if (jobFilterTimer !== null) clearTimeout(jobFilterTimer);
+  jobFilterTimer = setTimeout(() => {
+    jobFilterTimer = null;
+    refreshPagesAndEvents();
+  }, 220);
+}
+
 async function refreshPagesAndEvents() {
+  const seq = ++pagesSeq;
   const d = document.getElementById("flt-date").value || todayLocalIso();
   const kind = document.getElementById("flt-kind").value;
   const st = document.getElementById("flt-status").value;
@@ -520,13 +602,20 @@ async function refreshPagesAndEvents() {
   if (st) q.set("status", st);
   if (job) q.set("job_id", job);
 
-  const [rp, re] = await Promise.all([
-    fetch(`/monitor/api/pages?${q.toString()}`),
-    fetch(`/monitor/api/events?date=${encodeURIComponent(d)}&limit=100`)
-  ]);
+  let rp, re;
+  try {
+    [rp, re] = await Promise.all([
+      fetch(`/monitor/api/pages?${q.toString()}`),
+      fetch(`/monitor/api/events?date=${encodeURIComponent(d)}&limit=100`)
+    ]);
+  } catch {
+    return;
+  }
+  if (seq !== pagesSeq) return;
 
   if (rp.ok) {
     const data = await rp.json();
+    if (seq !== pagesSeq) return;
     const tb = document.getElementById("tbody-pages");
     if (!data.pages || !data.pages.length) {
       tb.innerHTML = '<tr><td colspan="8" class="muted">No matching pages for this date.</td></tr>';
@@ -535,7 +624,9 @@ async function refreshPagesAndEvents() {
         const flags = [];
         if (p.slow_page) flags.push('<span class="tag slow">SLOW</span>');
         if (p.json_parse_failed) flags.push('<span class="tag err">PARSE FAIL</span>');
-        if (p.ollama_load_ms > 0) flags.push('<span class="tag cold">COLD LOAD</span>');
+        if ((p.ollama_load_ms || 0) >= COLD_LOAD_THRESHOLD_MS) {
+          flags.push('<span class="tag cold">COLD LOAD</span>');
+        }
         (p.pass2_rereads || []).forEach(f => {
           flags.push(`<span class="tag p2">P2:${esc(f)}</span>`);
         });
@@ -582,7 +673,19 @@ async function refreshPagesAndEvents() {
 }
 
 async function refreshAll() {
-  await Promise.all([refreshStatus(), refreshSummary(), refreshPagesAndEvents()]);
+  if (isRefreshing) return;
+  isRefreshing = true;
+  try {
+    const nowToday = todayLocalIso();
+    const dateInput = document.getElementById("flt-date");
+    if (lastKnownToday && dateInput.value === lastKnownToday && nowToday !== lastKnownToday) {
+      dateInput.value = nowToday;
+    }
+    lastKnownToday = nowToday;
+    await Promise.all([refreshStatus(), refreshSummary(), refreshPagesAndEvents()]);
+  } finally {
+    isRefreshing = false;
+  }
 }
 
 function copyLogDir() {
@@ -595,7 +698,8 @@ function downloadCsv() {
   window.location.href = `/monitor/api/export.csv?date=${encodeURIComponent(d)}`;
 }
 
-document.getElementById("flt-date").value = todayLocalIso();
+lastKnownToday = todayLocalIso();
+document.getElementById("flt-date").value = lastKnownToday;
 refreshAll();
 setInterval(() => {
   if (document.getElementById("chk-auto").checked && document.visibilityState === "visible") {
@@ -626,8 +730,7 @@ def build_monitor_router(
 
     @router.get("/api/status")
     async def monitor_status() -> dict[str, Any]:
-        ollama_ok = await check_ollama_health()
-        vram = await get_vram_status()
+        ollama_ok, vram = await asyncio.gather(check_ollama_health(), get_vram_status())
         return {
             "version": APP_VERSION,
             "uptime_seconds": round(max(0.0, time.monotonic() - started_monotonic), 1),
@@ -642,11 +745,11 @@ def build_monitor_router(
         }
 
     @router.get("/api/summary")
-    async def monitor_summary(days: int = Query(default=1, ge=1, le=90)) -> dict[str, Any]:
+    def monitor_summary(days: int = Query(default=1, ge=1, le=90)) -> dict[str, Any]:
         return compute_summary(settings.page_log_dir, days=days)
 
     @router.get("/api/pages")
-    async def monitor_pages(
+    def monitor_pages(
         date_str: str | None = Query(default=None, alias="date"),
         kind: str = Query(default=""),
         page_status: str = Query(default="", alias="status"),
@@ -654,7 +757,7 @@ def build_monitor_router(
         limit: int = Query(default=200, ge=1, le=1000),
     ) -> dict[str, Any]:
         target_date = _parse_date_or_today(date_str)
-        rows = read_jsonl_records(settings.page_log_dir / f"pages-{target_date}.jsonl")
+        rows = read_page_records(settings.page_log_dir, target_date)
         if kind:
             rows = [r for r in rows if r.get("kind") == kind]
         if page_status:
@@ -671,7 +774,7 @@ def build_monitor_router(
         }
 
     @router.get("/api/events")
-    async def monitor_events(
+    def monitor_events(
         date_str: str | None = Query(default=None, alias="date"),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
@@ -685,14 +788,18 @@ def build_monitor_router(
         }
 
     @router.get("/api/export.csv")
-    async def monitor_export_csv(
+    def monitor_export_csv(
         date_str: str | None = Query(default=None, alias="date"),
     ) -> Response:
         target_date = _parse_date_or_today(date_str)
         csv_path = settings.page_log_dir / f"pages-{target_date}.csv"
         jsonl_path = settings.page_log_dir / f"pages-{target_date}.jsonl"
+        content = ""
         if csv_path.is_file():
-            content = csv_path.read_text(encoding="utf-8-sig")
+            try:
+                content = csv_path.read_text(encoding="utf-8-sig")
+            except OSError:
+                content = _synthesize_csv_from_jsonl(jsonl_path)
         else:
             content = _synthesize_csv_from_jsonl(jsonl_path)
         return Response(
