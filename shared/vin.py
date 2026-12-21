@@ -54,14 +54,14 @@ _HANDWRITING_CONFUSIONS: dict[str, tuple[tuple[str, int], ...]] = {
     "B": (("8", 1), ("6", 3), ("R", 3)),
     "2": (("Z", 1), ("7", 3)),
     "Z": (("2", 1), ("7", 3)),
-    "0": (("D", 1), ("U", 3)),
+    "0": (("D", 1), ("U", 3), ("C", 3)),
     "D": (("0", 1), ("B", 3)),
     "4": (("A", 1), ("H", 3), ("9", 3)),
     "A": (("4", 1), ("H", 3)),
     "6": (("G", 1), ("B", 3), ("5", 3)),
     "G": (("6", 1), ("C", 2)),
-    "1": (("7", 1), ("L", 2), ("J", 3)),
-    "7": (("1", 1), ("Z", 3), ("2", 3)),
+    "1": (("7", 1), ("L", 2), ("J", 3), ("T", 3)),
+    "7": (("1", 1), ("Z", 3), ("2", 3), ("T", 3)),
     "U": (("V", 1), ("0", 3)),
     "V": (("U", 1), ("Y", 2)),
     "C": (("G", 2), ("0", 3)),
@@ -341,12 +341,80 @@ def normalize_vin(raw: str) -> VinNormalization:
     return VinNormalization(raw=raw or "", normalized="".join(chars), substitutions=subs)
 
 
+# Shared Stellantis WMIs that legitimately cover multiple sister brands
+_WMI_SHARED_MAKES: dict[str, tuple[str, ...]] = {
+    "1C3": ("Chrysler", "Dodge"),
+    "2C3": ("Chrysler", "Dodge"),
+    "3C3": ("Chrysler", "Dodge"),
+    "2C4": ("Chrysler", "Dodge"),
+    "1C4": ("Jeep", "Chrysler", "Dodge"),
+    "1C6": ("Ram", "Dodge", "Chrysler"),
+    "3C6": ("Ram", "Dodge", "Chrysler"),
+}
+
+_MAKE_ALIASES: dict[str, str] = {
+    "chevy": "chevrolet",
+    "vw": "volkswagen",
+    "benz": "mercedes-benz",
+    "mercedes": "mercedes-benz",
+    "ram trucks": "ram",
+}
+
+_NON_VIN_SENTINELS: frozenset[str] = frozenset(
+    {
+        "UNABLETOLOCATE",
+        "MISSING",
+        "NOLABEL",
+        "NONE",
+        "NA",
+        "UNKNOWN",
+        "ILLEGIBLE",
+        "NOTVISIBLE",
+        "NOTFOUND",
+        "DESTROYED",
+        "REMOVED",
+        "CORRODED",
+        "RUSTED",
+        "UNREADABLE",
+    }
+)
+
+
+def _normalize_make_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip().lower())
+    return _MAKE_ALIASES.get(cleaned, cleaned)
+
+
+def _expand_expected_year(expected_year: str) -> int | None:
+    s = (expected_year or "").strip()
+    if not s.isdigit():
+        return None
+    val = int(s)
+    if len(s) == 2:
+        return 2000 + val if val <= 50 else 1900 + val
+    return val
+
+
+def _make_matches_wmi(expected_make: str, vin: str, decoded_make: str | None) -> bool:
+    exp = _normalize_make_name(expected_make)
+    if not exp or not decoded_make:
+        return True
+    shared = _WMI_SHARED_MAKES.get(vin[:3].upper())
+    candidates = shared if shared else (decoded_make,)
+    for cand in candidates:
+        c = cand.lower()
+        if exp in c or c in exp:
+            return True
+    return False
+
+
 def compute_check_digit(vin: str) -> str:
     """Compute ISO 3779 / NHTSA position-9 check digit for a 17-character VIN."""
-    if len(vin) != 17:
-        raise ValueError(f"VIN must be 17 characters to compute check digit, got {len(vin)}")
+    cleaned = (vin or "").strip().upper()
+    if len(cleaned) != 17:
+        raise ValueError(f"VIN must be 17 characters to compute check digit, got {len(cleaned)}")
     total = 0
-    for ch, weight in zip(vin, _VIN_WEIGHTS, strict=True):
+    for ch, weight in zip(cleaned, _VIN_WEIGHTS, strict=True):
         if ch not in _VIN_TRANSLITERATION:
             raise ValueError(f"Illegal character '{ch}' in VIN")
         total += _VIN_TRANSLITERATION[ch] * weight
@@ -356,10 +424,11 @@ def compute_check_digit(vin: str) -> str:
 
 def decode_model_year(vin: str) -> int | None:
     """Decode model year from position 10 using position 7 for 1980-2009 vs 2010-2039."""
-    if len(vin) != 17:
+    cleaned = (vin or "").strip().upper()
+    if len(cleaned) != 17:
         return None
-    pos7 = vin[6]
-    pos10 = vin[9]
+    pos7 = cleaned[6]
+    pos10 = cleaned[9]
     if pos7.isalpha():
         return _YEAR_CODES_2010_2039.get(pos10)
     if pos7.isdigit():
@@ -369,9 +438,10 @@ def decode_model_year(vin: str) -> int | None:
 
 def decode_wmi_make(vin: str) -> str | None:
     """Decode vehicle make from the 3-character World Manufacturer Identifier (offline)."""
-    if len(vin) < 3:
+    cleaned = (vin or "").strip().upper()
+    if len(cleaned) < 3:
         return None
-    return _WMI_MAKES.get(vin[:3])
+    return _WMI_MAKES.get(cleaned[:3])
 
 
 def suggest_vin_repairs(
@@ -381,24 +451,23 @@ def suggest_vin_repairs(
     max_suggestions: int = 5,
 ) -> list[VinRepairCandidate]:
     """Generate ranked single-character handwriting repairs that pass ISO 3779 check-digit."""
-    if len(normalized_vin) != 17:
+    vin = (normalized_vin or "").strip().upper()
+    if len(vin) != 17:
         return []
-    if any(ch not in _VIN_TRANSLITERATION for ch in normalized_vin):
+    if any(ch not in _VIN_TRANSLITERATION for ch in vin):
         return []
 
-    expected_year_int: int | None = None
-    if expected_year and expected_year.strip().isdigit():
-        expected_year_int = int(expected_year.strip())
-    expected_make_clean = expected_make.strip().lower()
+    expected_year_int = _expand_expected_year(expected_year)
+    expected_make_clean = _normalize_make_name(expected_make)
 
     candidates: list[VinRepairCandidate] = []
-    for idx, orig in enumerate(normalized_vin):
+    for idx, orig in enumerate(vin):
         confusions = _HANDWRITING_CONFUSIONS.get(orig, ())
         # Also allow replacing position 9 (check digit) directly with any valid check digit
         options: list[tuple[str, int]] = list(confusions)
         if idx == 8:
             try:
-                exact_cd = compute_check_digit(normalized_vin)
+                exact_cd = compute_check_digit(vin)
                 if exact_cd != orig and all(c != exact_cd for c, _ in options):
                     options.append((exact_cd, 2))
             except ValueError:
@@ -407,7 +476,7 @@ def suggest_vin_repairs(
         for repl, base_cost in options:
             if repl == orig or repl not in _VIN_TRANSLITERATION:
                 continue
-            trial = normalized_vin[:idx] + repl + normalized_vin[idx + 1 :]
+            trial = vin[:idx] + repl + vin[idx + 1 :]
             try:
                 if compute_check_digit(trial) != trial[8]:
                     continue
@@ -418,14 +487,22 @@ def suggest_vin_repairs(
             dec_make = decode_wmi_make(trial)
             score = base_cost * 10
             # Penalize altering WMI if original WMI was already known and new one isn't
-            if idx < 3 and decode_wmi_make(normalized_vin) and not dec_make:
+            if idx < 3 and decode_wmi_make(vin) and not dec_make:
                 score += 25
             # Reward matching known WMI / Year from form
             if dec_make:
                 score -= 3
-            if expected_make_clean and dec_make and expected_make_clean in dec_make.lower():
+            if (
+                expected_make_clean
+                and dec_make
+                and _make_matches_wmi(expected_make_clean, trial, dec_make)
+            ):
                 score -= 12
-            if expected_year_int and dec_year == expected_year_int:
+            if expected_year_int and dec_year in (
+                expected_year_int,
+                expected_year_int - 30,
+                expected_year_int + 30,
+            ):
                 score -= 10
             elif expected_year_int and dec_year and dec_year != expected_year_int:
                 score += 8
@@ -518,18 +595,17 @@ def validate_vin(
             expected_make=expected_make,
         )
 
-    if expected_year and expected_year.strip().isdigit() and dec_year:
-        if int(expected_year.strip()) != dec_year:
+    exp_year_int = _expand_expected_year(expected_year)
+    if exp_year_int and dec_year:
+        # Tolerate 30-year ISO cycle ambiguity (>10k GVWR / motorcycles reuse year codes)
+        if exp_year_int != dec_year and abs(exp_year_int - dec_year) != 30:
             warnings.append(
                 f"VIN year ({dec_year}) does not match form Year ({expected_year.strip()})"
             )
-    if expected_make and dec_make:
-        if expected_make.strip().lower() not in dec_make.lower() and (
-            dec_make.lower() not in expected_make.strip().lower()
-        ):
-            warnings.append(
-                f"VIN make ({dec_make}) does not match form Make ({expected_make.strip()})"
-            )
+    if expected_make and dec_make and not _make_matches_wmi(expected_make, vin, dec_make):
+        warnings.append(
+            f"VIN make ({dec_make}) does not match form Make ({expected_make.strip()})"
+        )
 
     return VinValidationResult(
         raw=raw or "",
@@ -565,8 +641,13 @@ def cross_check_tr13a_vins(
         primary_vin=p1.normalized or p3.normalized,
         all_match=len(mismatches) == 0,
         mismatches=mismatches,
-        metadata_warnings=p1.warnings,
+        metadata_warnings=p1.warnings if p1.normalized else p3.warnings,
     )
+
+
+def _is_non_vin_sentinel(raw: str) -> bool:
+    alnum = re.sub(r"[^A-Za-z0-9]", "", (raw or "").upper())
+    return not alnum or alnum in _NON_VIN_SENTINELS
 
 
 def cross_check_tr13b_vins(
@@ -576,30 +657,48 @@ def cross_check_tr13b_vins(
     fed_cert_vin: str = "",
 ) -> VinCrossCheckResult:
     """Cross-check TR-13B Public VIN against secondary 17-char VINs on Page 5."""
-    pub = normalize_vin(public_vin).normalized
+    pub = "" if _is_non_vin_sentinel(public_vin) else normalize_vin(public_vin).normalized
     mismatches: list[str] = []
     checks = (
         ("Unibody/Secondary VIN", unibody_vin),
         ("Frame/Secondary VIN", frame_vin),
         ("Federal Cert Label VIN", fed_cert_vin),
     )
+    cleaned_secondaries: list[tuple[str, str]] = []
     for label, raw_val in checks:
+        if _is_non_vin_sentinel(raw_val):
+            continue
         cleaned = normalize_vin(raw_val).normalized
         if not cleaned:
             continue
+        cleaned_secondaries.append((label, cleaned))
+
+    ref_vin = pub
+    ref_label = "Public VIN"
+    if not ref_vin:
+        # When Public VIN is blank, still cross-check secondary VINs against the first full/best one
+        full_secs = [(lbl, val) for lbl, val in cleaned_secondaries if len(val) == 17]
+        if full_secs:
+            ref_label, ref_vin = full_secs[0]
+        elif cleaned_secondaries:
+            ref_label, ref_vin = cleaned_secondaries[0]
+
+    for label, cleaned in cleaned_secondaries:
+        if not ref_vin or (not pub and label == ref_label and cleaned == ref_vin):
+            continue
         # Only flag full 17-char VIN mismatches (partial/derivative frame/unibody numbers are valid
-        # when they are a trailing substring of the Public VIN)
+        # when they are a trailing substring of the reference VIN)
         if len(cleaned) == 17:
-            if pub and cleaned != pub:
-                mismatches.append(f"{label} ({cleaned}) != Public VIN ({pub})")
-        elif len(cleaned) >= 6 and pub and cleaned not in pub:
+            if cleaned != ref_vin:
+                mismatches.append(f"{label} ({cleaned}) != {ref_label} ({ref_vin})")
+        elif len(cleaned) >= 6 and cleaned not in ref_vin:
             mismatches.append(
-                f"{label} ({cleaned}) does not match trailing digits of Public VIN ({pub})"
+                f"{label} ({cleaned}) does not match trailing digits of {ref_label} ({ref_vin})"
             )
 
-    pub_check = validate_vin(public_vin)
+    pub_check = validate_vin(pub if pub else ref_vin)
     return VinCrossCheckResult(
-        primary_vin=pub,
+        primary_vin=pub or ref_vin,
         all_match=len(mismatches) == 0,
         mismatches=mismatches,
         metadata_warnings=pub_check.warnings,

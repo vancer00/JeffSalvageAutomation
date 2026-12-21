@@ -40,13 +40,14 @@ _MONTH_NAMES: dict[str, int] = {
 }
 
 _ISO_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
-_US_NUM_RE = re.compile(r"^(\d{1,2})[-/.\s](\d{1,2})[-/.\s](\d{2}|\d{4})$")
-_NO_YEAR_RE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})$")
+_STRICT_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_US_NUM_RE = re.compile(r"^(\d{1,2})\s*[-/.\s]\s*(\d{1,2})\s*[-/.\s]\s*(\d{2}|\d{4})$")
+_NO_YEAR_RE = re.compile(r"^(\d{1,2})\s*[-/.]\s*(\d{1,2})$")
 _MONTH_DAY_YEAR_RE = re.compile(
     r"^([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,|\s)+(\d{2}|\d{4})$"
 )
 _DAY_MONTH_YEAR_RE = re.compile(
-    r"^(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\.?(?:,|\s)+(\d{2}|\d{4})$"
+    r"^(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([A-Za-z]+)\.?(?:,|\s)+(\d{2}|\d{4})$"
 )
 _MONTH_DAY_ONLY_RE = re.compile(r"^([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?$")
 
@@ -147,7 +148,7 @@ def format_portal_date(
     cleaned = (iso_date or "").strip()
     if not cleaned:
         return ""
-    if not _ISO_RE.match(cleaned):
+    if not _STRICT_ISO_RE.match(cleaned):
         parsed = parse_us_date(cleaned)
         if not parsed.valid:
             raise ValueError(f"Cannot format invalid date '{iso_date}': {parsed.error}")

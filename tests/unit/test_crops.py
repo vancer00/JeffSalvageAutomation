@@ -114,8 +114,9 @@ def test_scanner_margin_shift_and_shrink_to_fit_auto_registration() -> None:
     crops = extract_template_crops(
         img, "tr13b_0417", page_index=0, fields=["control_number", "public_vin"], auto_register=True
     )
-    # Registered bbox shifts down cleanly with the shifted table frame (public_vin 0.213 -> ~0.243)
-    assert crops["control_number"].bbox[1] > 0.100
+    # control_number sits ABOVE the outer table frame (0.048 vs 0.1077), so projecting through
+    # tpl_frame -> page_frame places it accurately above the shifted frame y1=0.148 (~0.094).
+    assert 0.088 <= crops["control_number"].bbox[1] <= 0.105
     assert crops["public_vin"].bbox[1] > 0.235
 
 
@@ -143,3 +144,71 @@ def test_pdf_text_layer_anchoring_and_thin_vlm_bbox_value_padding() -> None:
     # Thin VLM bbox around a label must expand generously downward so the value below is visible
     dyn = extract_dynamic_crops(page, {"title_state": (0.10, 0.05, 0.35, 0.07)})
     assert dyn["title_state"].bbox[3] >= 0.095
+
+
+def test_real_300dpi_tr13b_frame_detection_and_anchor_proximity_guard() -> None:
+    """Ensure 300-DPI thin borders aren't eroded and 'AGENCY' doesn't snap to top row (#58)."""
+    from pathlib import Path
+
+    import pymupdf
+
+    from shared.crops import detect_table_frame_box
+
+    pdf_path = Path("forms/templates/TR-13B_0417_blank.pdf")
+    doc = pymupdf.open(str(pdf_path))
+    page = doc[0]
+    w, h = page.rect.width, page.rect.height
+    pix = page.get_pixmap(dpi=300)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
+
+    frame = detect_table_frame_box(img)
+    assert frame is not None
+    assert abs(frame[3] - 0.9268) < 0.015, f"Bottom outer border drifted: {frame}"
+
+    text_lines = []
+    for block in page.get_text("dict")["blocks"]:
+        for ln in block.get("lines", []):
+            txt = "".join(sp["text"] for sp in ln["spans"]).strip()
+            bx0, by0, bx1, by1 = ln["bbox"]
+            if txt:
+                text_lines.append(
+                    {"text": txt, "bbox": (bx0 / w, by0 / h, bx1 / w, by1 / h)}
+                )
+
+    crops = extract_template_crops(
+        img,
+        "tr13b_0417",
+        page_index=0,
+        fields=["officer_agency", "officer_rank", "part_hood", "inspection_street"],
+        text_lines=text_lines,
+    )
+    # officer_agency must anchor near y=0.783, NOT 'COLLECTED BY AGENCY' at y=0.122
+    assert crops["officer_agency"].bbox[1] > 0.74
+    assert crops["officer_rank"].bbox[1] > 0.74
+    assert 0.40 <= crops["part_hood"].bbox[1] <= 0.44
+    assert 0.73 <= crops["inspection_street"].bbox[1] <= 0.78
+
+
+def test_boost_red_ink_ignores_single_warm_noise_pixel_on_grayscale() -> None:
+    """A single warm dust pixel must NOT trigger red-ink isolation and blank B&W digits (#58)."""
+    gray = Image.new("RGB", (200, 80), (250, 250, 250))
+    draw = ImageDraw.Draw(gray)
+    draw.rectangle([40, 20, 160, 60], fill=(25, 25, 25))
+    gray.putpixel((2, 2), (240, 180, 180))  # 1 warm noise pixel
+    out = boost_red_ink(gray)
+    arr = np.asarray(out)
+    # Black digits must stay dark (< 50), not wiped to white
+    assert int(arr[40, 100, 0]) < 50
+    assert int(arr[5, 5, 0]) > 230
+
+
+def test_extract_dynamic_crops_skips_non_finite_coords() -> None:
+    page = _synthetic_color_page()
+    dyn = extract_dynamic_crops(
+        page,
+        {
+            "nan_box": (float("nan"), 0.1, 0.5, 0.5),
+            "inf_box": (0.1, 0.1, float("inf"), 0.5),
+        },
+    )
+    assert dyn == {}

@@ -55,10 +55,11 @@ _COMBINED_SHORTHAND: dict[str, tuple[str, str]] = {
 }
 
 _PART_CANONICAL_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("floor_pan", ("trunk floor pan", "trunk floor", "floor pan", "floorplan", "floor plan")),
+    ("quarter_panel", ("quarter panel", "quarter", "qtr panel", "qtr")),
     ("fender", ("fender", "fnd", "fndr")),
     ("bumper", ("bumper", "bmpr", "bpr", "fascia")),
     ("door", ("door", "dr", "drs", "doors")),
-    ("quarter_panel", ("quarter panel", "quarter", "qtr panel", "qtr")),
     ("hood", ("hood", "bonnet")),
     (
         "tailgate_decklid",
@@ -73,11 +74,10 @@ _PART_CANONICAL_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "liftgate",
         ),
     ),
-    ("pickup_cargo_box", ("cargo box", "pickup box", "truck bed", "bed", "box")),
-    ("engine", ("engine", "eng", "motor")),
+    ("pickup_cargo_box", ("cargo box", "pickup box", "truck bed", "bed")),
+    ("engine", ("engine", "eng", "long block", "short block")),
     ("transmission", ("transmission", "trans", "tranny", "gearbox")),
     ("frame", ("frame", "subframe", "rail", "cradle")),
-    ("floor_pan", ("floor pan", "floorplan", "trunk floor")),
     ("cab", ("truck cab", "cab")),
     ("body", ("vehicle body", "body shell", "unibody")),
 )
@@ -173,10 +173,9 @@ def normalize_part_label(raw: str) -> NormalizedPartSignature:
             continue
         if tok == "rr":
             # 'rr' means right-rear on doors/quarters/fenders when no side set, or rear on bumpers
-            if part_type == "bumper":
-                position = position or "rear"
-            else:
-                position = position or "rear"
+            if part_type != "bumper" and not side:
+                side = "right"
+            position = position or "rear"
             continue
         if tok in _SIDE_SYNONYMS and not side:
             side = _SIDE_SYNONYMS[tok]
@@ -236,8 +235,10 @@ def extract_part2_major_mentions(narrative: str) -> list[str]:
     """Extract major component part phrases mentioned in TR-13A Part 2 narrative."""
     if not (narrative or "").strip():
         return []
-    # Split clauses on commas, semicolons, 'and', newlines
-    chunks = re.split(r"[,;\n]+|\band\b", narrative, flags=re.IGNORECASE)
+    # Split clauses on commas, semicolons, periods, newlines, 'and', and slashes
+    # while keeping compact shorthand like L/F or R/R intact.
+    protected = re.sub(r"\b([lLrR])/([fFrR])\b", r"\1\2", narrative)
+    chunks = re.split(r"[,;./\n]+|\band\b", protected, flags=re.IGNORECASE)
     found: list[str] = []
     seen_sigs: set[tuple[str, str, str]] = set()
     for chunk in chunks:
@@ -284,10 +285,14 @@ def reconcile_stage_a_receipts(stage_a: StageAData) -> ReceiptReconciliation:
         )
 
     # Also pull major components mentioned in Part 2 narrative if not already covered by Part 3
+    # (including when Part 3 specifies a more specific side/position for the same part_type).
+    p3_types = {pt for pt, _s, _p in seen_sigs}
     for idx, mention in enumerate(extract_part2_major_mentions(stage_a.tr13a_repairs_explanation)):
         sig = normalize_part_label(mention)
         key_sig = (sig.part_type, sig.side, sig.position)
         if key_sig in seen_sigs:
+            continue
+        if (not sig.side and not sig.position) and sig.part_type in p3_types:
             continue
         seen_sigs.add(key_sig)
         expected_entries.append(
@@ -299,25 +304,32 @@ def reconcile_stage_a_receipts(stage_a: StageAData) -> ReceiptReconciliation:
             no_repairs_title_expected=not bool(stage_a.tr13a_repairs_explanation.strip())
         )
 
+    expected_sigs = [normalize_part_label(label) for _rk, _src, label, _dt in expected_entries]
     receipt_sigs = [normalize_part_label(item.part_name) for item in stage_a.receipt_parts]
+
+    # Global highest-score assignment so an ambiguous early row never steals a better match later
+    candidate_pairs: list[tuple[float, int, int]] = []
+    for e_idx, exp_sig in enumerate(expected_sigs):
+        for r_idx, r_sig in enumerate(receipt_sigs):
+            sc = score_part_match(exp_sig, r_sig)
+            if sc >= 0.5:
+                candidate_pairs.append((sc, e_idx, r_idx))
+    candidate_pairs.sort(key=lambda t: (-t[0], t[1], t[2]))
+
+    matched_for_expected: dict[int, tuple[int, float]] = {}
     used_receipt_indices: set[int] = set()
+    for sc, e_idx, r_idx in candidate_pairs:
+        if e_idx in matched_for_expected or r_idx in used_receipt_indices:
+            continue
+        matched_for_expected[e_idx] = (r_idx, sc)
+        used_receipt_indices.add(r_idx)
+
     verified_set = set(stage_a.verified_part_keys)
     rows: list[ReconciliationRow] = []
-
-    for row_key, source, label, detail in expected_entries:
-        exp_sig = normalize_part_label(label)
-        best_idx: int | None = None
-        best_score = 0.0
-        for r_idx, r_sig in enumerate(receipt_sigs):
-            if r_idx in used_receipt_indices:
-                continue
-            sc = score_part_match(exp_sig, r_sig)
-            if sc > best_score:
-                best_score = sc
-                best_idx = r_idx
-
-        if best_idx is not None and best_score >= 0.5:
-            used_receipt_indices.add(best_idx)
+    for e_idx, (row_key, source, label, detail) in enumerate(expected_entries):
+        match_info = matched_for_expected.get(e_idx)
+        if match_info is not None:
+            r_idx, best_score = match_info
             rows.append(
                 ReconciliationRow(
                     row_key=row_key,
@@ -325,7 +337,7 @@ def reconcile_stage_a_receipts(stage_a: StageAData) -> ReceiptReconciliation:
                     tr13a_label=label,
                     tr13a_detail=detail,
                     status="matched",
-                    matched_receipt=stage_a.receipt_parts[best_idx],
+                    matched_receipt=stage_a.receipt_parts[r_idx],
                     match_score=round(best_score, 2),
                 )
             )

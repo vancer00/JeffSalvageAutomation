@@ -240,7 +240,8 @@
         "bbox": [0.502, 0.414, 0.942, 0.437],
         "label": "Hood",
         "anchor_phrases": ["hood"],
-        "anchor_x_range": [0.48, 0.96],
+        "anchor_x_range": [0.48, 0.65],
+        "anchor_max_dy": 0.06,
         "value_below": 0.007,
         "pad_top": 0.006
       },
@@ -319,7 +320,7 @@
       "inspection_street": {
         "bbox": [0.476, 0.752, 0.944, 0.789],
         "label": "Inspection Location - Address",
-        "anchor_phrases": ["inspection location - address", "inspection location"],
+        "anchor_phrases": ["inspection location - address"],
         "anchor_x_range": [0.44, 0.96],
         "value_below": 0.025,
         "pad_top": 0.005
@@ -329,6 +330,7 @@
         "label": "Agency",
         "anchor_phrases": ["agency"],
         "anchor_x_range": [0.0, 0.35],
+        "anchor_max_dy": 0.08,
         "value_below": 0.026,
         "pad_top": 0.005
       },
@@ -337,6 +339,7 @@
         "label": "Rank",
         "anchor_phrases": ["rank"],
         "anchor_x_range": [0.28, 0.52],
+        "anchor_max_dy": 0.08,
         "value_below": 0.026,
         "pad_top": 0.005
       },

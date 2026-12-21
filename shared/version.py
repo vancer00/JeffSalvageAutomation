@@ -6,7 +6,7 @@ import re
 
 APP_VERSION = "1.0.11"
 
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE)
 
 
 def normalize_version(version: str) -> str:

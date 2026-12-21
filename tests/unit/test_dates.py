@@ -40,6 +40,11 @@ def test_format_portal_date_all_four_formats() -> None:
     assert format_portal_date("2026-12-10", "MM-DD-YYYY") == "12-10-2026"
     assert format_portal_date("2026-12-10", "YYYY-MM-DD") == "2026-12-10"
     assert format_portal_date("12/10/26", "DD-MM-YYYY") == "10-12-2026"
+    assert format_portal_date("2026/12/10", "MM/DD/YYYY") == "12/10/2026"
+    assert format_portal_date("2026-1-5", "YYYY-MM-DD") == "2026-01-05"
+    assert parse_us_date("Dec. 10th, 2026").iso_date == "2026-12-10"
+    assert parse_us_date("10th of Dec 2026").iso_date == "2026-12-10"
+    assert parse_us_date("12 / 10 / 2026").iso_date == "2026-12-10"
 
     with pytest.raises(ValueError):
         format_portal_date("02/30/2026", "DD-MM-YYYY")

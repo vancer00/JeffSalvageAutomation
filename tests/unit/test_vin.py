@@ -108,3 +108,46 @@ def test_tr13a_and_tr13b_multi_vin_cross_checks() -> None:
     )
     assert b_diff.all_match is False
     assert len(b_diff.mismatches) == 2
+
+
+def test_wave2a_vin_edge_cases() -> None:
+    # Lowercase helper inputs
+    assert compute_check_digit("1hgcm82633a004352") == "3"
+    assert decode_model_year("1hgcm82633a004352") == 2003
+    assert decode_wmi_make("1hgcm82633a004352") == "Honda"
+
+    # Shared Stellantis WMI (2C3 accepts both Chrysler & Dodge)
+    tpl_dodge = "2C3CDXBG0LH100001"
+    cd = compute_check_digit(tpl_dodge)
+    dodge_vin = tpl_dodge[:8] + cd + tpl_dodge[9:]
+    res_dodge = validate_vin(dodge_vin, expected_year="20", expected_make="Dodge")
+    assert res_dodge.check_digit_valid is True
+    assert res_dodge.warnings == []
+
+    # Make alias ('Chevy' -> Chevrolet) + 30-year cycle tolerance
+    tpl_chevy = "1G1ZT53806F100001"
+    chevy_vin = tpl_chevy[:8] + compute_check_digit(tpl_chevy) + tpl_chevy[9:]
+    res_chevy = validate_vin(chevy_vin, expected_year="2006", expected_make="Chevy")
+    assert res_chevy.warnings == []
+
+    # Non-VIN sentinel notes ignored & blank public VIN still cross-checks secondaries
+    b_sentinels = cross_check_tr13b_vins(
+        public_vin="1HGCM82633A004352",
+        unibody_vin="UNABLE TO LOCATE",
+        frame_vin="MISSING",
+        fed_cert_vin="NO LABEL",
+    )
+    assert b_sentinels.all_match is True
+    assert b_sentinels.mismatches == []
+
+    b_blank_pub = cross_check_tr13b_vins(
+        public_vin="",
+        unibody_vin="1HGCM82633A004352",
+        frame_vin="1HGCM82633A004359",
+    )
+    assert b_blank_pub.all_match is False
+    assert len(b_blank_pub.mismatches) == 1
+
+    # TR-13A validates P3 when P1 is blank
+    a_p3 = cross_check_tr13a_vins("", "1HGCM82633A004359")
+    assert any("check digit" in w.lower() for w in a_p3.metadata_warnings)

@@ -78,3 +78,40 @@ def test_part2_narrative_fallback_and_no_repairs_title_notice() -> None:
     stage_a_empty = StageAData()
     rec_empty = reconcile_stage_a_receipts(stage_a_empty)
     assert rec_empty.no_repairs_title_expected is True
+
+
+def test_wave2a_receipt_edge_cases() -> None:
+    # 'RR Door' sets side='right' and position='rear'; 'RR Bumper' stays side=''
+    rr_door = normalize_part_label("RR Door")
+    assert (rr_door.part_type, rr_door.side, rr_door.position) == ("door", "right", "rear")
+    rr_bmp = normalize_part_label("RR Bumper")
+    assert (rr_bmp.part_type, rr_bmp.side, rr_bmp.position) == ("bumper", "", "rear")
+
+    # 'trunk floor pan' classifies as floor_pan, NOT tailgate_decklid
+    tfp = normalize_part_label("Trunk Floor Pan")
+    assert tfp.part_type == "floor_pan"
+
+    # Broad non-major words do not trigger false component matches
+    assert normalize_part_label("Blower Motor").part_type == ""
+    assert normalize_part_label("Glove Box Latch").part_type == ""
+
+    # Best-score global assignment: generic row 0 must not steal exact match for row 1
+    stage_a = StageAData(
+        tr13a_major_parts=[
+            MajorComponentPartRow(part_name="Door"),
+            MajorComponentPartRow(part_name="Left Front Door"),
+        ],
+        tr13a_repairs_explanation="Replaced door. Also hood/front bumper.",
+        receipt_parts=[
+            ReceiptPartItem(part_name="LH Front Door", seller="LKQ"),
+        ],
+    )
+    rec = reconcile_stage_a_receipts(stage_a)
+    by_label = {r.tr13a_label: r for r in rec.rows}
+    assert by_label["Left Front Door"].status == "matched"
+    assert by_label["Door"].status == "missing_receipt"
+    # Redundant generic Part 2 'Door' should be suppressed when Part 3 already has Left Front Door
+    assert not any(r.source == "part2_narrative" and r.tr13a_label == "Door" for r in rec.rows)
+    # Period/slash splits should find Hood & Front Bumper
+    assert any(r.tr13a_label == "Hood" for r in rec.rows)
+    assert any(r.tr13a_label == "Front Bumper" for r in rec.rows)

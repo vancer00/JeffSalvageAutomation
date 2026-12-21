@@ -9,10 +9,9 @@ from typing import Any, Protocol
 from PIL import Image
 
 from shared.crops import (
-    boost_red_ink,
     crop_normalized_region,
+    extract_template_crops,
     image_to_png_bytes,
-    load_form_template,
 )
 from shared.dates import parse_us_date
 from shared.parsers import (
@@ -56,15 +55,17 @@ def _crop_from_template(
     page_index: int,
     field_name: str,
 ) -> tuple[bytes, bytes | None]:
-    tpl = load_form_template(template_name)
-    spec = tpl.get("pages", {}).get(str(page_index), {}).get(field_name)
-    if not spec:
+    crops = extract_template_crops(
+        image,
+        template_name,
+        page_index=page_index,
+        fields=[field_name],
+        auto_register=True,
+    )
+    res = crops.get(field_name)
+    if res is None:
         return image_to_png_bytes(image), None
-    bbox = tuple(float(v) for v in spec["bbox"])
-    cropped = crop_normalized_region(image, bbox, pad=0.004)  # type: ignore[arg-type]
-    raw_bytes = image_to_png_bytes(cropped)
-    enhanced = image_to_png_bytes(boost_red_ink(cropped)) if spec.get("red_boost") else None
-    return raw_bytes, enhanced
+    return res.png_bytes, res.enhanced_png_bytes
 
 
 class PageExtractor:

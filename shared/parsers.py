@@ -106,6 +106,7 @@ US_STATE_NAME_TO_CODE: dict[str, str] = {
     "NORTH CAROLINA": "NC",
     "NORTH DAKOTA": "ND",
     "OHIO": "OH",
+    "OHIO BMV": "OH",
     "OKLAHOMA": "OK",
     "OREGON": "OR",
     "PENNSYLVANIA": "PA",
@@ -115,6 +116,7 @@ US_STATE_NAME_TO_CODE: dict[str, str] = {
     "SOUTH DAKOTA": "SD",
     "TENNESSEE": "TN",
     "TEXAS": "TX",
+    "TXDMV": "TX",
     "UTAH": "UT",
     "VERMONT": "VT",
     "VIRGINIA": "VA",
@@ -124,6 +126,12 @@ US_STATE_NAME_TO_CODE: dict[str, str] = {
     "WYOMING": "WY",
     "ONTARIO": "ON",
     "QUEBEC": "QC",
+    "MI SOS": "MI",
+    "IND BMV": "IN",
+    "IN BMV": "IN",
+    "IL SOS": "IL",
+    "NYSDMV": "NY",
+    "NCDMV": "NC",
 }
 
 _STATE_NAMES_BY_LENGTH: tuple[tuple[str, str], ...] = tuple(
@@ -133,7 +141,8 @@ _STATE_NAMES_BY_LENGTH: tuple[tuple[str, str], ...] = tuple(
 
 def normalize_us_state(raw: str) -> str:
     """Normalize a 2-letter code, full US state name, or DMV/MVC header into a 2-letter code."""
-    cleaned = re.sub(r"\s+", " ", (raw or "").strip().upper())
+    cleaned = re.sub(r"[^A-Z0-9\s]", "", (raw or "").upper())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return ""
     if cleaned in US_STATE_CODES:
@@ -145,7 +154,7 @@ def normalize_us_state(raw: str) -> str:
 
 # Michigan DLN/PID: 1 letter followed by 12 digits, optionally grouped with spaces/hyphens
 _MI_DLN_RE = re.compile(
-    r"(?i)(?:\b(?:MI|MICHIGAN)\s+)?(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)?[:#\s-]*"
+    r"(?i)(?:^|[\s,;/-])(?:(?:\b(?:MI|MICHIGAN)\s+)?(?:\b(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)\s*[:#-]?\s*)?)"
     r"([A-Z][\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{3})\b"
 )
 
@@ -168,19 +177,23 @@ _MI_DLN_FUZZY_RE = re.compile(
 )
 
 # Explicit DL/ID label or state prefix + alphanumeric license containing >= 5 digits
+# Requires a separator between the 2-letter state code and token so "OH123456" isn't split.
 _EXPLICIT_STATE_DLN_RE = re.compile(
-    r"(?i)(?:[,;/\-|\s]+|^)(?:(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)\s*[:#-]?\s*)?"
-    r"\b([A-Z]{2})\s*[-:#]?\s*([A-Z0-9][A-Z0-9-]{4,16})\b"
+    r"(?i)(?:[,;/\-|\s]+|^)(?:\b(?:DLN?|DL\s*#|ID\s*#|PID\s*#?)\s*[:#-]?\s*)?"
+    r"\b([A-Z]{2})(?:[\s\-:#]+)([A-Z0-9][A-Z0-9 -]{4,20}[A-Z0-9])\b"
 )
 
 # Explicit DL#/ID#/PID# label without state prefix
 _LABELED_DLN_RE = re.compile(
-    r"(?i)(?:[,;/\-|\s]+|^)(?:DLN?|DL|DRIVER'?S?\s*LIC(?:ENSE)?|PID|STATE\s*ID)\s*(?:#|NO\.?|:)?\s*"
-    r"(?:([A-Z]{2})\s*[-:#]?\s*)?([A-Z0-9][A-Z0-9-]{4,16})\b"
+    r"(?i)(?:[,;/\-|\s]+|^)\b(?:DLN?|DL|DRIVER'?S?\s*LIC(?:ENSE)?|PID|STATE\s*ID)"
+    r"(?:\s*(?:#|NO\.?|:)\s*|\s+)"
+    r"(?:([A-Z]{2})[\s\-:#]+)?([A-Z0-9][A-Z0-9-]{4,16})\b"
 )
 
+# Require an explicit separator or DL/ID/PID label before bare N/A / NONE / NO ID / NO PID
 _NONE_DLN_RE = re.compile(
-    r"(?i)(?:[,;/\-|\s]+|^)(?:DLN?|ID|PID)?\s*[:#-]?\s*(NONE|N/?A|NO\s+DLN?)$"
+    r"(?i)(?:(?:[,;/\-|:]+\s*|\b(?:DLN?|ID|PID)\s*[:#-]?\s*|\s+\b(?:DLN?|ID|PID)\s+)"
+    r"(?:NONE|N/?A|NO\s+(?:DLN?|ID|PID))|\s+(?:NONE|NO\s+(?:DLN?|ID|PID)))$"
 )
 
 # Strong legal/business entity suffixes & automotive trade terms
@@ -252,12 +265,13 @@ _AUTO_BUSINESS_TERMS: tuple[str, ...] = (
 _NAME_SUFFIXES: frozenset[str] = frozenset({"JR", "JR.", "SR", "SR.", "II", "III", "IV", "V"})
 
 _UNIT_RE = re.compile(
-    r"(?i)(?:,\s*|\s+)(APT|APARTMENT|STE|SUITE|UNIT|LOT|BLDG|BUILDING|FL|FLOOR|RM|ROOM|#)"
-    r"\.?\s*([A-Z0-9-]+)$"
+    r"(?i)(?:^|,\s*|\s+)(APT|APARTMENT|STE|SUITE|UNIT|LOT|BLDG|BUILDING|FL|FLOOR|RM|ROOM|#)"
+    r"(?:\.?\s*#?\s*)([A-Z0-9-]+)$"
 )
 
 _CITY_STATE_ZIP_RE = re.compile(
-    r"^\s*([^,\d]+?)(?:,\s*|\s+)(?:([A-Za-z]{2})\s+)?(\d{5}(?:-\d{4})?)\s*$"
+    r"^\s*([^,\d]+?)(?:,\s*|\s+)(?:([A-Za-z][A-Za-z .]{1,20}?)(?:,\s*|\s+))?"
+    r"(\d{5}(?:-\d{4})?)\s*$"
 )
 
 
@@ -345,10 +359,25 @@ def parse_dln_box(raw: str, default_state: str = "MI") -> OwnerDlnSplit:
     if not cleaned:
         return OwnerDlnSplit(raw=raw or "", has_dln=False)
 
-    if re.fullmatch(r"(?i)(?:NONE|N/?A|NO|NO\s+DLN?)", cleaned):
+    if re.fullmatch(r"(?i)(?:NONE|N/?A|NO|NO\s+(?:DLN?|ID|PID))", cleaned):
         return OwnerDlnSplit(raw=raw or "", has_dln=False)
 
-    # Check Michigan 1-letter + 12-digit format first (with OCR digit-slip repair)
+    # Check explicit out-of-state 2-letter prefix BEFORE MI default so FL/MD/MN 13-char DLNs
+    # aren't hijacked as Michigan licenses.
+    state_match = re.match(r"(?i)^([A-Z]{2})[\s\-:#]+([A-Z0-9 -]{4,22})$", cleaned)
+    if state_match:
+        st = state_match.group(1).upper()
+        tok = _clean_dln_token(state_match.group(2))
+        if st in US_STATE_CODES and any(c.isdigit() for c in tok):
+            return OwnerDlnSplit(
+                raw=raw or "",
+                has_dln=True,
+                dln_state=st,
+                dln_number=tok,
+                state_inferred=False,
+            )
+
+    # Check Michigan 1-letter + 12-digit format (with OCR digit-slip repair)
     mi_match = _MI_DLN_RE.search(cleaned)
     if mi_match:
         return OwnerDlnSplit(
@@ -381,12 +410,13 @@ def parse_dln_box(raw: str, default_state: str = "MI") -> OwnerDlnSplit:
                 state_inferred="MI" not in cleaned.upper(),
             )
 
-    # Check explicit 2-letter state prefix + license token (must contain digits)
-    state_match = re.match(r"(?i)^([A-Z]{2})\s*[-:#]?\s*([A-Z0-9-]{4,18})$", cleaned)
-    if state_match:
-        st = state_match.group(1).upper()
-        tok = _clean_dln_token(state_match.group(2))
-        if st in US_STATE_CODES and any(c.isdigit() for c in tok):
+    # Check compact 2-letter state prefix + license token (e.g. "OH123456") only when
+    # the suffix is strictly digits/separators or non-MI state prefix
+    compact_state = re.match(r"(?i)^([A-Z]{2})([A-Z0-9-]{4,18})$", cleaned)
+    if compact_state:
+        st = compact_state.group(1).upper()
+        tok = _clean_dln_token(compact_state.group(2))
+        if st in US_STATE_CODES and any(c.isdigit() for c in tok) and tok[0].isdigit():
             return OwnerDlnSplit(
                 raw=raw or "",
                 has_dln=True,
@@ -433,13 +463,33 @@ def split_owner_and_dln(raw: str) -> OwnerDlnSplit:
     if not cleaned:
         return OwnerDlnSplit(raw=raw or "")
 
-    # 1. Explicit NONE / N/A trailing marker
+    # 1. Explicit NONE / N/A / NO ID / NO PID trailing marker
+    if re.fullmatch(r"(?i)(?:NONE|N/?A|NO\s+(?:DLN?|ID|PID))", cleaned):
+        return OwnerDlnSplit(raw=raw or "", owner_name="", has_dln=False)
     none_match = _NONE_DLN_RE.search(cleaned)
     if none_match:
         owner = _clean_owner_fragment(cleaned[: none_match.start()])
         return OwnerDlnSplit(raw=raw or "", owner_name=owner, has_dln=False)
 
-    # 2. Michigan DLN/PID ([A-Z]\d{12} with optional spaces/dashes and optional MI/DL# prefix)
+    # 2. Explicit out-of-state 2-letter prefix + license token BEFORE MI default so FL/MD/MN
+    # 13-char licenses aren't hijacked as Michigan.
+    for st_match in _EXPLICIT_STATE_DLN_RE.finditer(cleaned):
+        st = st_match.group(1).upper()
+        tok = _clean_dln_token(st_match.group(2))
+        if st in US_STATE_CODES and st != "MI" and sum(c.isdigit() for c in tok) >= 4:
+            before = cleaned[: st_match.start()]
+            after = cleaned[st_match.end() :]
+            owner = _clean_owner_fragment(f"{before} {after}")
+            return OwnerDlnSplit(
+                raw=raw or "",
+                owner_name=owner,
+                has_dln=True,
+                dln_state=st,
+                dln_number=tok,
+                state_inferred=False,
+            )
+
+    # 3. Michigan DLN/PID ([A-Z]\d{12} with optional spaces/dashes and optional MI/DL# prefix)
     mi_match = _MI_DLN_RE.search(cleaned)
     if mi_match:
         dln = _clean_dln_token(mi_match.group(1))
@@ -462,7 +512,7 @@ def split_owner_and_dln(raw: str) -> OwnerDlnSplit:
             before = cleaned[: fuzzy_match.start()]
             after = cleaned[fuzzy_match.end() :]
             owner = _clean_owner_fragment(f"{before} {after}")
-            explicit_mi = bool(re.search(r"(?i)\b(?:MI|MICHIGAN)", fuzzy_match.group(0)))
+            explicit_mi = bool(re.search(r"(?i)\b(?:MI|MICHIGAN)\b", fuzzy_match.group(0)))
             return OwnerDlnSplit(
                 raw=raw or "",
                 owner_name=owner,
@@ -472,7 +522,7 @@ def split_owner_and_dln(raw: str) -> OwnerDlnSplit:
                 state_inferred=not explicit_mi,
             )
 
-    # 3. Explicitly labeled DL# / ID# / PID# (with optional 2-letter state prefix)
+    # 4. Explicitly labeled DL# / ID# / PID# (with optional 2-letter state prefix)
     labeled_match = _LABELED_DLN_RE.search(cleaned)
     if labeled_match:
         st = (labeled_match.group(1) or "").upper()
@@ -488,10 +538,10 @@ def split_owner_and_dln(raw: str) -> OwnerDlnSplit:
                 has_dln=True,
                 dln_state=valid_st,
                 dln_number=tok,
-                state_inferred=valid_st != st,
+                state_inferred=not (st and st in US_STATE_CODES),
             )
 
-    # 4. Out-of-state 2-letter prefix + license token containing >= 4 digits
+    # 5. Explicit MI 2-letter prefix + non-13-char license token containing >= 4 digits
     for st_match in _EXPLICIT_STATE_DLN_RE.finditer(cleaned):
         st = st_match.group(1).upper()
         tok = _clean_dln_token(st_match.group(2))
@@ -545,7 +595,10 @@ def classify_ownership(owner_name: str) -> OwnershipClassification:
         if re.search(pattern, upper):
             matched.append(term)
 
-    if "& SONS" in upper or "AND SONS" in upper or "& CO" in upper:
+    if (
+        re.search(r"(?<!\w)(?:&|AND)\s+SONS(?!\w)", upper)
+        or re.search(r"(?<!\w)&\s*CO\.?(?!\w)", upper)
+    ):
         matched.append("& SONS/CO")
 
     if matched:
@@ -556,9 +609,18 @@ def classify_ownership(owner_name: str) -> OwnershipClassification:
             matched_terms=matched,
         )
 
+    # Two-token names like "John Ford" or "Mary Dodge" are common surnames, not dealerships
+    surname_like_makes = {"FORD", "DODGE", "HONDA", "TOYOTA", "CHEVROLET"}
+    word_count = len(cleaned.split())
     for term in _AUTO_BUSINESS_TERMS:
         pattern = rf"(?<!\w){re.escape(term)}(?!\w)"
         if re.search(pattern, upper):
+            if term in surname_like_makes and word_count <= 2:
+                continue
+            if term in surname_like_makes and " & " in upper and re.match(
+                r"^[A-Z]+(?:\s+[A-Z]+)?\s+&\s+[A-Z]+(?:\s+[A-Z]+)?$", upper
+            ):
+                continue
             matched.append(term)
 
     if matched:
@@ -569,9 +631,12 @@ def classify_ownership(owner_name: str) -> OwnershipClassification:
             matched_terms=matched,
         )
 
-    # Ampersand between multi-word phrases (not simple "John & Jane Smith")
-    if " & " in upper and len(cleaned.split()) >= 4 and not re.match(
-        r"^[A-Z]+ & [A-Z]+ [A-Z]+$", upper
+    # Ampersand between multi-word phrases (not "John & Jane Smith" or "John Smith & Jane Doe")
+    if (
+        " & " in upper
+        and word_count >= 4
+        and not re.match(r"^[A-Z]+ & [A-Z]+ [A-Z]+$", upper)
+        and not re.match(r"^[A-Z]+ [A-Z]+ & [A-Z]+ [A-Z]+$", upper)
     ):
         return OwnershipClassification(
             owner_name=cleaned,
@@ -594,19 +659,30 @@ def split_person_name(full_name: str) -> PersonNameParts:
     if not cleaned:
         return PersonNameParts(raw=full_name or "")
 
-    # Handle "Last, First Middle" format
+    # Handle "Last, First Middle [Suffix]" AND "First [Middle] Last, Jr."
     if "," in cleaned:
         parts = [p.strip() for p in cleaned.split(",", 1)]
-        last_part, rest = parts[0], parts[1]
-        rest_tokens = rest.split()
-        if rest_tokens:
-            first = rest_tokens[0]
-            middle = " ".join(rest_tokens[1:])
+        left_part, right_part = parts[0], parts[1]
+        right_tokens = right_part.split()
+        # If the trailing fragment after the comma is purely a suffix ("John Smith, Jr.")
+        if (
+            right_tokens
+            and len(right_tokens) == 1
+            and right_tokens[0].upper().rstrip(",.") in _NAME_SUFFIXES
+        ):
+            cleaned = f"{left_part} {right_tokens[0]}".strip()
+        elif right_tokens:
+            suffix = ""
+            if len(right_tokens) >= 2 and right_tokens[-1].upper().rstrip(",.") in _NAME_SUFFIXES:
+                suffix = right_tokens.pop()
+            first = right_tokens[0]
+            middle = " ".join(right_tokens[1:])
+            last_name = f"{left_part} {suffix}".strip()
             return PersonNameParts(
                 raw=full_name or "",
                 first_name=first,
                 middle_name=middle,
-                last_name=last_part,
+                last_name=last_name,
             )
 
     tokens = cleaned.split()
@@ -684,7 +760,10 @@ def parse_address(
             street_line = street_line[: unit_match.start()].strip(" ,")
 
     city = re.sub(r"\s+", " ", (city_raw or "").strip())
-    state = (state_raw or "").strip().upper()
+    raw_state_clean = (state_raw or "").strip()
+    state = normalize_us_state(raw_state_clean) if raw_state_clean else ""
+    if raw_state_clean and not state and len(raw_state_clean) == 2:
+        state = raw_state_clean.upper()
     zip_code = (zip_raw or "").strip()
     state_inferred = False
 
@@ -694,8 +773,8 @@ def parse_address(
             if not city:
                 city = cz_match.group(1).strip(" ,")
             if not state and cz_match.group(2):
-                cand_st = cz_match.group(2).upper()
-                if cand_st in US_STATE_CODES:
+                cand_st = normalize_us_state(cz_match.group(2))
+                if cand_st:
                     state = cand_st
             if not zip_code:
                 zip_code = cz_match.group(3).strip()

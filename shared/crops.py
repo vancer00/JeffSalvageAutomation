@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +48,7 @@ def load_form_template(template_name: str) -> dict[str, Any]:
 
 
 def _downscale_rgb(image: Image.Image, max_dim: int = 900) -> Image.Image:
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     w, h = rgb.size
     if max(w, h) > max_dim:
         scale = max_dim / max(w, h)
@@ -144,22 +146,44 @@ def detect_tr13a_gray_banners(image: Image.Image) -> tuple[float, float] | None:
 
 
 def detect_table_frame_box(image: Image.Image) -> BBox | None:
-    """Detect the heavy black outer grid rectangle on forms like TR-13B (immune to footer clip)."""
-    small = _downscale_rgb(image, max_dim=800)
-    sw, sh = small.size
-    arr = np.asarray(small, dtype=np.uint8)
-    dark = arr.min(axis=2) < 130
+    """Detect the heavy black outer grid rectangle on forms like TR-13B (immune to footer clip).
+
+    Uses block min-pooling before downscaling so thin 1px outer borders at 300 DPI are preserved
+    instead of being washed out by BOX averaging.
+    """
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    w, h = rgb.size
+    if w < 20 or h < 20:
+        return None
+    arr = np.asarray(rgb, dtype=np.uint8)
+    gray = arr.min(axis=2)
+
+    block = max(1, int(math.ceil(max(w, h) / 800)))
+    if block > 1:
+        pad_h = (block - (h % block)) % block
+        pad_w = (block - (w % block)) % block
+        if pad_h or pad_w:
+            gray = np.pad(gray, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=255)
+        nh = gray.shape[0] // block
+        nw = gray.shape[1] // block
+        pooled = gray.reshape(nh, block, nw, block).min(axis=(1, 3))
+    else:
+        pooled = gray
+
+    dark = pooled < 130
 
     # Long horizontal rules (>65% page width) and vertical rules (>55% page height)
-    h_rules = np.where(dark.mean(axis=1) >= 0.65)[0]
-    v_rules = np.where(dark.mean(axis=0) >= 0.55)[0]
+    eff_w = w / block
+    eff_h = h / block
+    h_rules = np.where(dark.sum(axis=1) >= eff_w * 0.65)[0]
+    v_rules = np.where(dark.sum(axis=0) >= eff_h * 0.55)[0]
     if len(h_rules) < 2 or len(v_rules) < 2:
         return None
 
-    x1 = float(v_rules[0]) / sw
-    x2 = float(v_rules[-1] + 1) / sw
-    y1 = float(h_rules[0]) / sh
-    y2 = float(h_rules[-1] + 1) / sh
+    x1 = max(0.0, float(v_rules[0] * block) / w)
+    x2 = min(1.0, float((v_rules[-1] + 1) * block) / w)
+    y1 = max(0.0, float(h_rules[0] * block) / h)
+    y2 = min(1.0, float((h_rules[-1] + 1) * block) / h)
     if (x2 - x1) < 0.65 or (y2 - y1) < 0.60:
         return None
     return (x1, y1, x2, y2)
@@ -225,6 +249,10 @@ def _map_bbox_with_banner_y(
     )
 
 
+def _normalize_anchor_text(text: str) -> str:
+    return text.lower().replace("\u2019", "'").replace("\u2018", "'")
+
+
 def _anchor_bbox_from_text_lines(
     spec: dict[str, Any],
     fallback_bbox: BBox,
@@ -239,18 +267,32 @@ def _anchor_bbox_from_text_lines(
     occurrence = int(spec.get("anchor_occurrence", 0))
     value_below = float(spec.get("value_below", 0.032))
     pad_top = float(spec.get("pad_top", 0.004))
+    max_dy = float(spec.get("anchor_max_dy", 0.12))
 
+    compiled_phrases: list[re.Pattern[str]] = []
+    for p in phrases:
+        norm_p = _normalize_anchor_text(str(p).strip())
+        if not norm_p:
+            continue
+        left_b = r"(?<!\w)" if norm_p[0].isalnum() else ""
+        right_b = r"(?!\w)" if norm_p[-1].isalnum() else ""
+        compiled_phrases.append(re.compile(f"{left_b}{re.escape(norm_p)}{right_b}"))
+    if not compiled_phrases:
+        return None
+
+    fx1, fy1, fx2, _fy2 = fallback_bbox
     matches: list[tuple[float, float, float, float]] = []
-    lower_phrases = [str(p).lower() for p in phrases]
     for ln in text_lines:
-        txt = str(ln.get("text", "")).strip().lower()
+        txt = _normalize_anchor_text(str(ln.get("text", "")).strip())
         lb = ln.get("bbox")
         if not txt or not lb or len(lb) != 4:
             continue
         lx0, ly0, lx1, ly1 = float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])
         if lx0 < min_x - 0.04 or lx0 > max_x + 0.04:
             continue
-        if any(p in txt for p in lower_phrases):
+        if abs(ly0 - fy1) > max_dy:
+            continue
+        if any(pat.search(txt) for pat in compiled_phrases):
             matches.append((lx0, ly0, lx1, ly1))
 
     if not matches:
@@ -260,8 +302,6 @@ def _anchor_bbox_from_text_lines(
         return None
 
     lx0, ly0, _lx1, ly1 = matches[occurrence]
-    # Keep template column horizontal span shifted gently if page margins shifted
-    fx1, _fy1, fx2, _fy2 = fallback_bbox
     ny1 = max(0.0, ly0 - pad_top)
     ny2 = min(1.0, ly1 + value_below)
     # Ensure left edge never cuts off the detected label start
@@ -284,7 +324,7 @@ def refine_bbox_for_value_below(
     if height_frac <= 0.015 or height_frac >= 0.095 or y2 >= 0.98:
         return bbox
 
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     w, h = rgb.size
     left = max(0, min(w - 1, int(round(x1 * w))))
     right = max(left + 1, min(w, int(round(x2 * w))))
@@ -342,7 +382,7 @@ def crop_normalized_region(
     pad: float = 0.0,
 ) -> Image.Image:
     """Crop a normalized [x1, y1, x2, y2] box from a PIL RGB image strictly in RAM."""
-    rgb = image.convert("RGB")
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     width, height = rgb.size
     x1, y1, x2, y2 = clamp_padded_bbox(bbox, pad=pad)
     left = max(0, min(width - 1, int(round(x1 * width))))
@@ -353,16 +393,23 @@ def crop_normalized_region(
 
 
 def boost_red_ink(image: Image.Image) -> Image.Image:
-    """Isolate red-ink glyphs (such as TR-13B's top-right Control Number) using R - max(G, B)."""
-    rgb = np.asarray(image.convert("RGB"), dtype=np.int16)
+    """Isolate red-ink glyphs (such as TR-13B's top-right Control Number) using R - max(G, B).
+
+    Uses a cluster/percentile threshold so a single warm scanner dust pixel never blanks out
+    an otherwise monochrome/grayscale scan.
+    """
+    src = image if image.mode == "RGB" else image.convert("RGB")
+    rgb = np.asarray(src, dtype=np.int16)
     red = rgb[:, :, 0]
     green = rgb[:, :, 1]
     blue = rgb[:, :, 2]
 
     redness = np.clip(red - np.maximum(green, blue), 0, 255).astype(np.float32)
-    peak = float(redness.max())
-    if peak >= 15.0:
-        scaled = np.clip((redness / peak) * 255.0, 0, 255)
+    red_mask = redness >= 18.0
+    min_red_pixels = max(10, int(redness.size * 0.0005))
+    if int(red_mask.sum()) >= min_red_pixels:
+        scale_peak = max(18.0, float(np.percentile(redness[red_mask], 95)))
+        scaled = np.clip((redness / scale_peak) * 255.0, 0, 255)
         enhanced = np.where(scaled < 32.0, 0.0, scaled)
         gray = (255.0 - enhanced).astype(np.uint8)
     else:
@@ -457,6 +504,23 @@ def extract_template_crops(
                 min(0.995, page_cbox[1] + th * scale_x),
             )
 
+    safe_page_frame = page_frame
+    if tpl_frame and page_frame:
+        ftw = max(1e-6, tpl_frame[2] - tpl_frame[0])
+        fth = max(1e-6, tpl_frame[3] - tpl_frame[1])
+        fpw = page_frame[2] - page_frame[0]
+        fph = page_frame[3] - page_frame[1]
+        f_scale_x = fpw / ftw
+        f_scale_y = fph / fth
+        if abs(f_scale_y - f_scale_x) > 0.05:
+            safe_page_frame = (
+                page_frame[0],
+                page_frame[1],
+                page_frame[2],
+                min(0.995, page_frame[1] + fth * f_scale_x),
+            )
+
+    rgb_image = image if image.mode == "RGB" else image.convert("RGB")
     results: dict[str, CropBytesResult] = {}
     for field_name, spec in page_spec.items():
         if fields is not None and field_name not in fields:
@@ -474,8 +538,8 @@ def extract_template_crops(
             effective_bbox = _map_bbox_with_banner_y(
                 bbox, tpl_banners, page_banners, tpl_cbox, safe_page_cbox
             )
-        elif tpl_frame and page_frame and field_name != "control_number":
-            effective_bbox = map_bbox_to_content_box(bbox, tpl_frame, page_frame)
+        elif tpl_frame and safe_page_frame:
+            effective_bbox = map_bbox_to_content_box(bbox, tpl_frame, safe_page_frame)
         elif tpl_cbox and safe_page_cbox:
             effective_bbox = map_bbox_to_content_box(bbox, tpl_cbox, safe_page_cbox)
         else:
@@ -489,9 +553,9 @@ def extract_template_crops(
 
         # Tier 3 downward value-zone framing so strokes below the baseline aren't clipped
         if spec.get("value_below"):
-            effective_bbox = refine_bbox_for_value_below(image, effective_bbox)
+            effective_bbox = refine_bbox_for_value_below(rgb_image, effective_bbox)
 
-        crop_img = crop_normalized_region(image, effective_bbox)
+        crop_img = crop_normalized_region(rgb_image, effective_bbox)
         enhanced_bytes: bytes | None = None
         if spec.get("red_boost") or spec.get("red_ink_boost"):
             enhanced_bytes = image_to_png_bytes(boost_red_ink(crop_img))
@@ -510,9 +574,15 @@ def extract_dynamic_crops(
     pad: float = 0.012,
 ) -> dict[str, CropBytesResult]:
     """Crop dynamic [x1, y1, x2, y2] regions returned by the VLM for titles/receipts/old forms."""
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
     results: dict[str, CropBytesResult] = {}
     for field_name, bbox in field_bboxes.items():
+        if not bbox or len(bbox) != 4:
+            continue
         x1, y1, x2, y2 = bbox
+        if not all(math.isfinite(float(v)) for v in (x1, y1, x2, y2)):
+            continue
+        x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
         # Tolerate 0..1000 Qwen2.5-VL coordinate space if model ever outputs pixel-thousandths
         if max(x1, y1, x2, y2) > 1.5:
             x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
@@ -526,7 +596,7 @@ def extract_dynamic_crops(
             max(0.01, min(1.0, x2 + pad)),
             max(0.01, min(1.0, y2 + pad + extra_down)),
         )
-        crop_img = crop_normalized_region(image, padded)
+        crop_img = crop_normalized_region(rgb, padded)
         results[field_name] = CropBytesResult(
             field=field_name,
             bbox=padded,

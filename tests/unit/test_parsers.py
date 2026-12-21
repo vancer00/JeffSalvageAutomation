@@ -151,3 +151,64 @@ def test_mi_dln_ocr_digit_repair_preserves_owner_split() -> None:
     assert box.dln_state == "MI"
     assert box.dln_number == "H536582419204"
     assert box.state_inferred is False
+
+
+def test_wave2a_parser_edge_cases() -> None:
+    # Out-of-state 13-char DLN must NOT be hijacked as MI
+    fl = split_owner_and_dln("Elena Cruz FL S123456789012")
+    assert fl.has_dln is True
+    assert fl.dln_state == "FL"
+    assert fl.dln_number == "S123456789012"
+    assert fl.owner_name == "Elena Cruz"
+
+    # Labeled DL# with 2-letter prefix must not truncate
+    ab = split_owner_and_dln("Sam Lee DL# AB123456")
+    assert ab.owner_name == "Sam Lee"
+    assert ab.has_dln is True
+    assert ab.dln_number == "AB123456"
+
+    # Word 'RAPID' ending in 'PID' must not get chopped
+    rap = split_owner_and_dln("RAPID S123456789012")
+    assert rap.owner_name == "RAPID"
+    assert rap.dln_number == "S123456789012"
+
+    # Bare trailing surname 'NA' must not be treated as N/A
+    na_name = split_owner_and_dln("DAVID NA")
+    assert na_name.owner_name == "DAVID NA"
+    assert na_name.has_dln is False
+
+    # Explicit NO ID / NO PID
+    no_id = split_owner_and_dln("Alex Ray - NO PID")
+    assert no_id.owner_name == "Alex Ray"
+    assert no_id.has_dln is False
+
+    # Name suffix with comma
+    jr = split_person_name("John Smith, Jr.")
+    assert (jr.first_name, jr.last_name) == ("John", "Smith Jr.")
+    jr2 = split_person_name("Smith, John Jr.")
+    assert (jr2.first_name, jr2.last_name) == ("John", "Smith Jr.")
+
+    # Surname false positives & co-owners
+    assert classify_ownership("John Ford").ownership_type == "Individual"
+    assert classify_ownership("Mary Dodge").ownership_type == "Individual"
+    assert classify_ownership("John Smith & Jane Doe").ownership_type == "Individual"
+    assert classify_ownership("Bill Brown Ford").ownership_type == "Business"
+
+    # Line-2 unit, Apt #4B, extra comma, full state name
+    addr = parse_address(
+        street_raw="100 Main St\nApt #4B",
+        city_zip_combined="Detroit, Michigan, 48201",
+    )
+    assert addr.street == "100 Main St"
+    assert addr.unit_type == "APT"
+    assert addr.unit_number == "4B"
+    assert addr.city == "Detroit"
+    assert addr.state == "MI"
+    assert addr.zip_code == "48201"
+    assert addr.state_inferred is False
+
+    # normalize_us_state handles punctuation
+    from shared.parsers import normalize_us_state
+
+    assert normalize_us_state("Michigan.") == "MI"
+    assert normalize_us_state("N.J.") == "NJ"

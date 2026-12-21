@@ -114,6 +114,7 @@ class _MockUpdateTransport:
 def test_semver_helpers() -> None:
     assert normalize_version("  v1.0.8 ") == "1.0.8"
     assert parse_semver("1.0.10") == (1, 0, 10)
+    assert parse_semver("V1.0.9") == (1, 0, 9)
     assert is_newer_version("1.0.10", "1.0.9") is True
     assert is_newer_version("v1.0.8", "1.0.7") is True
     assert is_newer_version("1.0.7", "1.0.7") is False
