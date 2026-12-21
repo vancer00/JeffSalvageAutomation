@@ -292,7 +292,7 @@ textarea:focus {
 .resize-edge-n { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
 .resize-edge-s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
 .resize-edge-w { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
-.resize-edge-e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.resize-edge-e { right: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
 .resize-edge-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 .resize-edge-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
 .resize-edge-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
@@ -346,7 +346,7 @@ textarea:focus {
 
 .workspace-desktop {
   display: grid;
-  grid-template-columns: 250px minmax(340px, 1fr) minmax(420px, 1.15fr);
+  grid-template-columns: 220px minmax(300px, 1fr) minmax(380px, 1.15fr);
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -364,7 +364,10 @@ textarea:focus {
 
 /* Stack multi-column grids to full width in the narrow Side Panel so VINs/DLNs/names never clip (#40) */
 .workspace-sidepanel .row-2,
-.workspace-sidepanel .row-3 {
+.workspace-sidepanel .row-3,
+.mode-sidepanel .modal .row-2,
+.mode-sidepanel .modal .row-3,
+.mode-sidepanel .recon-row {
   grid-template-columns: 1fr;
 }
 
@@ -723,6 +726,11 @@ textarea:focus {
 .flag-warning {
   background: var(--warning-soft);
   color: var(--warning);
+}
+
+.flag-info {
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 .repair-pills {

@@ -14,8 +14,18 @@ from shared.dates import DateFormat
 
 load_dotenv()
 
+def _env_int(name: str, default: int, *, min_val: int, max_val: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, min(max_val, int(raw)))
+    except ValueError:
+        return default
+
+
 HUB_HOST = "127.0.0.1"
-HUB_PORT = int(os.getenv("HUB_PORT", "47821"))
+HUB_PORT = _env_int("HUB_PORT", 47821, min_val=1, max_val=65535)
 
 
 class HubConfig(BaseModel):
@@ -34,7 +44,11 @@ class HubConfig(BaseModel):
         default_factory=lambda: os.getenv("WORKER_BROADCAST_IP", "255.255.255.255")
     )
     session_retention_hours: int = Field(
-        default_factory=lambda: int(os.getenv("HUB_SESSION_RETENTION_HOURS", "24"))
+        default_factory=lambda: _env_int(
+            "HUB_SESSION_RETENTION_HOURS", 24, min_val=1, max_val=168
+        ),
+        ge=1,
+        le=168,
     )
     date_formats: dict[str, DateFormat] = Field(
         default_factory=lambda: {

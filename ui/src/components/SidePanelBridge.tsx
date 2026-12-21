@@ -905,12 +905,23 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
                 style={{ width: 130, fontSize: 10 }}
                 onChange={async (e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = "";
                   if (!file) return;
-                  const parsed = JSON.parse(await file.text()) as PortalMappings;
-                  const saved = await savePortalMappings(parsed);
-                  onMappingsUpdated(saved);
-                  setStatusIsError(false);
-                  setStatusMsg("Imported portal mappings backup.");
+                  try {
+                    const parsed = JSON.parse(await file.text()) as PortalMappings;
+                    if (!parsed || typeof parsed !== "object" || typeof parsed.pages !== "object" || parsed.pages === null) {
+                      throw new Error("Invalid mappings file: expected a JSON object with a 'pages' map.");
+                    }
+                    const saved = await savePortalMappings(parsed);
+                    onMappingsUpdated(saved);
+                    setStatusIsError(false);
+                    setStatusMsg("Imported portal mappings backup.");
+                  } catch (err) {
+                    setStatusIsError(true);
+                    setStatusMsg(
+                      err instanceof Error ? err.message : "Failed to import mappings JSON."
+                    );
+                  }
                 }}
               />
             </label>

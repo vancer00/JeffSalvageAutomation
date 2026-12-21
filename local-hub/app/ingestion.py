@@ -7,13 +7,14 @@ import inspect
 import io
 import math
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps, ImageSequence
 
 from shared.crops import extract_dynamic_crops, extract_template_crops, image_to_png_bytes
 from shared.dates import parse_us_date
@@ -59,8 +60,12 @@ def render_pdf_pages_with_text(
     if lower.endswith((".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")) or not (
         file_bytes[:4] == b"%PDF"
     ):
-        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
-        return [(img, [])]
+        with Image.open(io.BytesIO(file_bytes)) as opened:
+            frames: list[tuple[Image.Image, list[dict[str, Any]]]] = []
+            for frame in ImageSequence.Iterator(opened):
+                transposed = ImageOps.exif_transpose(frame)
+                frames.append((transposed.convert("RGB"), []))
+            return frames or [(opened.convert("RGB"), [])]
 
     import pymupdf
 
@@ -432,6 +437,22 @@ def _apply_safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _safe_upload_name(filename: str) -> str:
+    base = Path(filename or "upload.pdf").name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
+    return cleaned or "upload.pdf"
+
+
+def _select_primary_kind(page_kinds: list[DocumentKind]) -> DocumentKind:
+    """Choose a PDF's primary document kind across all pages (prioritizing TR-13A/B)."""
+    if not page_kinds:
+        return "Unknown"
+    for target in ("TR-13A_P1", "TR-13A_P2", "TR-13A_P3", "TR-13B", "Vehicle_Title", "Receipt"):
+        if target in page_kinds:
+            return target
+    return page_kinds[0]
+
+
 def _guess_kind_offline(filename: str, page_index: int, total_pages: int) -> DocumentKind:
     lower = filename.lower()
     if "13b" in lower or "tr-13b" in lower or "recert" in lower:
@@ -468,7 +489,7 @@ class IngestionPipeline:
         self._wol_wait_seconds = wol_wait_seconds
         self._wol_poll_interval = wol_poll_interval
         self._dpi = dpi
-        self.gpu_status: GpuStatus = "ready"
+        self.gpu_status: GpuStatus = "offline"
 
     async def aclose(self) -> None:
         if hasattr(self._worker, "aclose"):
@@ -634,16 +655,15 @@ class IngestionPipeline:
                 self.gpu_status = "waking"
                 if on_gpu_status:
                     await on_gpu_status("waking")
-                elapsed = 0.0
-                while elapsed < self._wol_wait_seconds:
+                deadline = time.monotonic() + self._wol_wait_seconds
+                while time.monotonic() < deadline:
                     await asyncio.sleep(self._wol_poll_interval)
-                    elapsed += self._wol_poll_interval
                     if await self._worker.check_health():
                         self.gpu_status = "ready"
                         if on_gpu_status:
                             await on_gpu_status("ready")
                         return True
-            except ValueError:
+            except (ValueError, OSError):
                 pass
 
         self.gpu_status = "manual"
@@ -931,7 +951,7 @@ class IngestionPipeline:
         try:
             for file_idx, (filename, raw_bytes) in enumerate(files):
                 doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-                safe_name = Path(filename or "upload.pdf").name
+                safe_name = _safe_upload_name(filename)
                 if on_progress:
                     await on_progress(
                         case_id,
@@ -1090,9 +1110,9 @@ class IngestionPipeline:
                 page_urls: list[str] = []
                 crops: dict[str, FieldCropMeta] = {}
                 merged: dict[str, Any] = {}
-                for pg_idx, img, text_lines, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, text_lines, kind, fields in page_entries:
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
-                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
                     crops.update(
                         self._save_template_crops(
@@ -1135,9 +1155,9 @@ class IngestionPipeline:
                 page_urls = []
                 crops = {}
                 stage_a = StageAData()
-                for pg_idx, img, text_lines, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, text_lines, kind, fields in page_entries:
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
-                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
                     crops.update(
                         self._save_template_crops(
@@ -1200,10 +1220,12 @@ class IngestionPipeline:
                     stage_a_by_owner[stage_a.owner_name.strip().lower()] = case
 
             elif pk == "Vehicle_Title":
-                title_fields = page_entries[0][5] if page_entries else {}
+                title_fields = page_entries[0][4] if page_entries else {}
                 t_vin = normalize_vin(str(title_fields.get("vin", ""))).normalized
                 t_owner = str(title_fields.get("owner_name", "")).strip().lower()
-                target = stage_a_by_vin.get(t_vin) or stage_a_by_owner.get(t_owner)
+                target = (stage_a_by_vin.get(t_vin) if t_vin else None) or (
+                    stage_a_by_owner.get(t_owner) if t_owner else None
+                )
                 if target is None:
                     case_id = f"case-{uuid.uuid4().hex[:8]}"
                     target = InspectionCase(
@@ -1219,9 +1241,9 @@ class IngestionPipeline:
                     f"cases/{target.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls = []
-                for pg_idx, img, _text_lines, png_bytes, kind, fields in page_entries:
+                for pg_idx, img, _text_lines, kind, fields in page_entries:
                     rel_img = f"cases/{target.case_id}/pages/{doc_id}_p{pg_idx}.png"
-                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
                     if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
                         dyn_crops = self._save_dynamic_crops(
@@ -1235,6 +1257,8 @@ class IngestionPipeline:
                         self._apply_extracted_to_stage_a(
                             target.stage_a, kind, fields, doc_id, page_index=pg_idx
                         )
+                if target.stage_a is not None:
+                    target.stage_a = StageAData.model_validate(target.stage_a.model_dump())
                 target.documents.append(
                     DocumentArtifact(
                         document_id=doc_id,
@@ -1259,9 +1283,9 @@ class IngestionPipeline:
                 extracted_parts: list[ReceiptPartItem] = []
                 donor_vins: list[str] = []
                 seller_hint = ""
-                for pg_idx, _, _text_lines, png_bytes, _, fields in page_entries:
+                for pg_idx, img, _text_lines, _, fields in page_entries:
                     rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
-                    self._store.save_asset_bytes(rel_img, png_bytes)
+                    self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
                     if not seller_hint and fields.get("seller"):
                         seller_hint = str(fields["seller"])
@@ -1316,7 +1340,7 @@ class IngestionPipeline:
         total_files = max(1, len(files))
 
         for file_idx, (filename, raw_bytes) in enumerate(files):
-            safe_name = Path(filename or "upload.pdf").name
+            safe_name = _safe_upload_name(filename)
             if on_progress:
                 await on_progress(
                     "batch",
@@ -1328,22 +1352,22 @@ class IngestionPipeline:
             )
             page_entries: list[list[Any]] = []
             for pg_idx, (img, text_lines) in enumerate(pages):
-                png_bytes, vlm_bytes = await asyncio.to_thread(
-                    self._prepare_case_page_sync, img, None
-                )
+                # Encode only compact 1600px JPEG here; full-res PNGs encode per-page during save
+                # so we never hold BOTH 300-DPI PIL Image and PNG bytes for the whole batch (#61).
+                vlm_bytes = await asyncio.to_thread(encode_vlm_image_bytes, img)
                 hint = detect_kind_from_text_layer(text_lines)
                 if worker_online:
                     job_idx = len(vlm_jobs)
                     vlm_jobs.append((job_idx, f"{safe_name} p.{pg_idx + 1}", vlm_bytes, hint))
                     meta_per_page.append((file_idx, pg_idx))
                 kind = hint or _guess_kind_offline(safe_name, pg_idx, len(pages))
-                page_entries.append([pg_idx, img, text_lines, png_bytes, kind, {}])
+                page_entries.append([pg_idx, img, text_lines, kind, {}])
 
             parsed_docs.append(
                 {
                     "filename": safe_name,
                     "raw_bytes": raw_bytes,
-                    "primary_kind": page_entries[0][4] if page_entries else "Unknown",
+                    "primary_kind": _select_primary_kind([p[3] for p in page_entries]),
                     "pages": page_entries,
                 }
             )
@@ -1370,12 +1394,12 @@ class IngestionPipeline:
                 vlm_jobs, _on_pg_done, job_id=batch_job_id
             )
             for (f_idx, pg_idx), (kind, fields) in zip(meta_per_page, extracted, strict=True):
-                parsed_docs[f_idx]["pages"][pg_idx][4] = kind
-                parsed_docs[f_idx]["pages"][pg_idx][5] = fields
+                parsed_docs[f_idx]["pages"][pg_idx][3] = kind
+                parsed_docs[f_idx]["pages"][pg_idx][4] = fields
 
         for d in parsed_docs:
             d["pages"] = [tuple(p) for p in d["pages"]]
-            d["primary_kind"] = d["pages"][0][4] if d["pages"] else "Unknown"
+            d["primary_kind"] = _select_primary_kind([p[3] for p in d["pages"]])
 
         if on_progress:
             await on_progress("batch", "Grouping vehicles, titles & receipts...", 0.94)

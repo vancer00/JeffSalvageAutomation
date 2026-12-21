@@ -13,6 +13,8 @@ from PIL import Image, ImageDraw
 WM_NCLBUTTONDOWN = 0x00A1
 HTCAPTION = 2
 VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+SM_SWAPBUTTON = 23
 RESIZE_HIT_CODES: dict[str, int] = {
     "w": 10,   # HTLEFT
     "e": 11,   # HTRIGHT
@@ -188,13 +190,27 @@ class DesktopLifecycleController:
             from System import Action  # type: ignore[import-not-found]
 
             def _run() -> None:
-                hwnd = form.Handle.ToInt32()
-                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-                # Only enter Win32 modal move/resize loop if left mouse button is STILL held down!
-                if (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0:
+                hwnd = int(form.Handle.ToInt64())
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+                user32.GetSystemMetrics.restype = ctypes.c_int
+                user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+                user32.GetAsyncKeyState.restype = ctypes.c_short
+                user32.ReleaseCapture.argtypes = []
+                user32.ReleaseCapture.restype = ctypes.c_bool
+                user32.SendMessageW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_uint,
+                    ctypes.c_size_t,
+                    ctypes.c_ssize_t,
+                ]
+                user32.SendMessageW.restype = ctypes.c_ssize_t
+                primary_btn = VK_RBUTTON if user32.GetSystemMetrics(SM_SWAPBUTTON) else VK_LBUTTON
+                # Only enter Win32 modal move/resize loop if primary mouse button is STILL held
+                if (user32.GetAsyncKeyState(primary_btn) & 0x8000) == 0:
                     return
                 user32.ReleaseCapture()
-                user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_code, 0)
+                user32.SendMessageW(ctypes.c_void_p(hwnd), WM_NCLBUTTONDOWN, hit_code, 0)
 
             form.BeginInvoke(Action(_run))
             return True
@@ -252,7 +268,10 @@ class DesktopLifecycleController:
             return True
         self.window_hidden = True
         if self._window is not None and hasattr(self._window, "hide"):
-            self._window.hide()
+            try:
+                self._window.hide()
+            except Exception:
+                pass
         return False
 
     def show_window(self) -> None:
@@ -260,7 +279,32 @@ class DesktopLifecycleController:
         self.window_hidden = False
         if self._window is not None:
             if hasattr(self._window, "show"):
-                self._window.show()
+                try:
+                    self._window.show()
+                except Exception:
+                    pass
+            form = self._get_winforms_form()
+            if form is not None:
+                try:
+                    import System.Windows.Forms as WinForms  # type: ignore[import-not-found]
+                    from System import Action  # type: ignore[import-not-found]
+
+                    def _restore() -> None:
+                        if form.WindowState == WinForms.FormWindowState.Minimized:
+                            form.WindowState = (
+                                WinForms.FormWindowState.Maximized
+                                if self.is_maximized
+                                else WinForms.FormWindowState.Normal
+                            )
+                        form.Activate()
+
+                    if getattr(form, "InvokeRequired", False):
+                        form.Invoke(Action(_restore))
+                    else:
+                        _restore()
+                    return
+                except Exception:
+                    pass
             if hasattr(self._window, "restore") and not self.is_maximized:
                 try:
                     self._window.restore()

@@ -255,7 +255,12 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 }
               />
             </FieldWithCrop>
-            <FieldWithCrop label="State (Default MI)" copyValue={b.inspection_address.state}>
+            <FieldWithCrop
+              label="State (Default MI)"
+              crop={caseData.crops.inspection_city_zip}
+              onFocusCrop={onFocusCrop}
+              copyValue={b.inspection_address.state}
+            >
               <input
                 value={b.inspection_address.state}
                 onChange={(e) =>
@@ -642,6 +647,8 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 
           <FieldWithCrop
             label="SVI Number (Static Profile / Case)"
+            crop={caseData.crops.svi_number}
+            onFocusCrop={onFocusCrop}
             copyValue={b.svi_number || profile.svi_number}
           >
             <input

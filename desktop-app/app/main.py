@@ -98,12 +98,23 @@ def acquire_single_instance_lock(mutex_name: str = SINGLE_INSTANCE_MUTEX) -> tup
     """Ensure only one JeffAutomation instance runs on Windows; return (is_primary, handle)."""
     if sys.platform != "win32":
         return True, None
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel32.CreateMutexW(None, False, mutex_name)
     error_already_exists = 183
-    if kernel32.GetLastError() == error_already_exists:
+    if ctypes.get_last_error() == error_already_exists:
         return False, handle
     return True, handle
+
+
+def _show_native_error(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.MessageBoxW(None, message, title, 0x10)
+        except Exception:
+            pass
 
 
 def signal_existing_instance_to_focus() -> bool:
@@ -166,7 +177,13 @@ def main() -> int:
 
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
-    wait_for_hub_ready()
+    if not wait_for_hub_ready():
+        _show_native_error(
+            "JeffAutomation Startup Error",
+            f"Local Hub failed to start on {HUB_URL}. "
+            f"Check if another process is using port {HUB_PORT}.",
+        )
+        return 1
 
     def _tray_check_updates(_icon: Any, _item: Any) -> None:
         def _worker() -> None:
@@ -226,6 +243,13 @@ def main() -> int:
     window.events.restored += controller.handle_window_restored
 
     webview.start(gui="edgechromium")
+    server.should_exit = True
+    try:
+        tray_icon.stop()
+    except Exception:
+        pass
+    tray_thread.join(timeout=2.0)
+    server_thread.join(timeout=3.0)
     return 0
 
 

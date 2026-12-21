@@ -17,46 +17,58 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ documents, focusTarget, on
   const viewportRef = useRef<HTMLDivElement>(null);
   const pageFrameRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const panOriginRef = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  const lastScrolledNonceRef = useRef<number | null>(null);
+  const scrollTargetRef = useRef<CropFocusTarget | null>(null);
 
   const safeDocIdx = Math.min(selectedDocIdx, Math.max(0, documents.length - 1));
   const doc = documents[safeDocIdx];
   const pages = doc?.page_image_urls ?? [];
 
-  // Switch document & smoothly center viewport on the clicked snippet's red box (#26)
+  const scrollToFocusTarget = (target: CropFocusTarget) => {
+    const vp = viewportRef.current;
+    const frame = pageFrameRefs.current[target.pageIndex];
+    if (!vp || !frame) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const frameRect = frame.getBoundingClientRect();
+    const [x1, y1, x2, y2] = target.bbox ?? [0, 0, 1, 0.25];
+    const cxRatio = (x1 + x2) / 2;
+    const cyRatio = (y1 + y2) / 2;
+
+    const targetXInVp = frameRect.left - vpRect.left + vp.scrollLeft + frameRect.width * cxRatio;
+    const targetYInVp = frameRect.top - vpRect.top + vp.scrollTop + frameRect.height * cyRatio;
+
+    vp.scrollTo({
+      left: Math.max(0, targetXInVp - vp.clientWidth / 2),
+      top: Math.max(0, targetYInVp - vp.clientHeight / 2),
+      behavior: "smooth"
+    });
+    setVisiblePage(target.pageIndex + 1);
+  };
+
+  // Switch document & smoothly center viewport ONLY when focusTarget.nonce changes (#26, #61)
   useEffect(() => {
-    if (!focusTarget || !documents.length) return;
+    if (!focusTarget || !documents.length) {
+      scrollTargetRef.current = null;
+      return;
+    }
+    if (lastScrolledNonceRef.current === focusTarget.nonce) return;
+    lastScrolledNonceRef.current = focusTarget.nonce;
+    scrollTargetRef.current = focusTarget;
+
     const targetDocIdx = documents.findIndex((d) => d.document_id === focusTarget.documentId);
     if (targetDocIdx >= 0 && targetDocIdx !== selectedDocIdx) {
       setSelectedDocIdx(targetDocIdx);
     }
 
-    const scrollToTarget = () => {
-      const vp = viewportRef.current;
-      const frame = pageFrameRefs.current[focusTarget.pageIndex];
-      if (!vp || !frame) return;
-
-      const vpRect = vp.getBoundingClientRect();
-      const frameRect = frame.getBoundingClientRect();
-      const [x1, y1, x2, y2] = focusTarget.bbox ?? [0, 0, 1, 0.25];
-      const cxRatio = (x1 + x2) / 2;
-      const cyRatio = (y1 + y2) / 2;
-
-      const targetXInVp = frameRect.left - vpRect.left + vp.scrollLeft + frameRect.width * cxRatio;
-      const targetYInVp = frameRect.top - vpRect.top + vp.scrollTop + frameRect.height * cyRatio;
-
-      vp.scrollTo({
-        left: Math.max(0, targetXInVp - vp.clientWidth / 2),
-        top: Math.max(0, targetYInVp - vp.clientHeight / 2),
-        behavior: "smooth"
-      });
-      setVisiblePage(focusTarget.pageIndex + 1);
-    };
-
-    // Wait two frames so document switch / image layout completes before scrolling
-    const r1 = requestAnimationFrame(() => requestAnimationFrame(scrollToTarget));
-    const t1 = window.setTimeout(scrollToTarget, 180);
+    let r2: number | null = null;
+    const r1 = requestAnimationFrame(() => {
+      r2 = requestAnimationFrame(() => scrollToFocusTarget(focusTarget));
+    });
+    const t1 = window.setTimeout(() => scrollToFocusTarget(focusTarget), 180);
     return () => {
       cancelAnimationFrame(r1);
+      if (r2 !== null) cancelAnimationFrame(r2);
       window.clearTimeout(t1);
     };
   }, [focusTarget, documents, selectedDocIdx]);
@@ -205,6 +217,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({ documents, focusTarget, on
                     src={assetUrl(url)}
                     alt={`${doc.filename} page ${idx + 1}`}
                     draggable={false}
+                    onLoad={() => {
+                      const target = scrollTargetRef.current;
+                      if (
+                        target &&
+                        doc &&
+                        target.documentId === doc.document_id &&
+                        target.pageIndex === idx
+                      ) {
+                        scrollToFocusTarget(target);
+                      }
+                    }}
                     style={{
                       width: `${Math.round(540 * (zoom / 100))}px`,
                       height: "auto"

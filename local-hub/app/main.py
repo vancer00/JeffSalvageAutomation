@@ -74,6 +74,9 @@ class ConnectionManager:
     def __init__(self) -> None:
         self._connections: set[WebSocket] = set()
 
+    def register(self, ws: WebSocket) -> None:
+        self._connections.add(ws)
+
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
         self._connections.add(ws)
@@ -83,14 +86,21 @@ class ConnectionManager:
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         message = {"type": event_type, "payload": payload}
-        stale: list[WebSocket] = []
-        for ws in list(self._connections):
+        conns = list(self._connections)
+        if not conns:
+            return
+
+        async def _send(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_json(message)
+                await asyncio.wait_for(ws.send_json(message), timeout=2.0)
+                return None
             except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self._connections.discard(ws)
+                return ws
+
+        results = await asyncio.gather(*[_send(ws) for ws in conns], return_exceptions=True)
+        for res in results:
+            if isinstance(res, WebSocket):
+                self._connections.discard(res)
 
 
 class CasePatchRequest(BaseModel):
@@ -965,16 +975,20 @@ def create_hub_app(
                 await websocket.close(code=1008)
                 return
 
-        await ws_manager.connect(websocket)
+        await websocket.accept()
         try:
+            # Send initial snapshot BEFORE registering so concurrent broadcasts never race ahead
             await websocket.send_json({"type": "state_snapshot", "payload": _build_full_state()})
+            ws_manager.register(websocket)
             while True:
                 msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("type") == "ping":
                     await websocket.send_json({"type": "pong"})
                 elif msg.get("type") == "select_case":
                     cid = msg.get("case_id")
-                    if cid in store.cases:
+                    if isinstance(cid, str) and cid in store.cases:
                         store.active_case_id = cid
                         store.persist_session_state()
                         await ws_manager.broadcast("active_case_changed", {"active_case_id": cid})

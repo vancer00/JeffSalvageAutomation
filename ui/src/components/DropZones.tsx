@@ -161,7 +161,9 @@ export const DropZones: React.FC<DropZonesProps> = ({
             Unassigned Receipts ({unassignedReceipts.length})
           </div>
           {unassignedReceipts.map((r) => {
-            const targetId = selectedCaseByReceipt[r.receipt_id] || stageACases[0]?.case_id || "";
+            const storedTarget = selectedCaseByReceipt[r.receipt_id];
+            const validStored = storedTarget && stageACases.some((c) => c.case_id === storedTarget);
+            const targetId = validStored ? storedTarget : (stageACases[0]?.case_id ?? "");
             return (
               <div
                 key={r.receipt_id}

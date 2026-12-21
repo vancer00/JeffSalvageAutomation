@@ -153,6 +153,7 @@ export const App: React.FC = () => {
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [hubDisconnected, setHubDisconnected] = useState<boolean>(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
+  const [desktopControls, setDesktopControls] = useState<boolean>(mode === "desktop");
 
   const pendingPatchesRef = useRef<
     Record<
@@ -258,7 +259,10 @@ export const App: React.FC = () => {
 
     if (mode === "desktop") {
       void fetchWindowState()
-        .then((st) => setWindowMaximized(Boolean(st.maximized)))
+        .then((st) => {
+          setDesktopControls(Boolean(st.desktop_controls));
+          setWindowMaximized(Boolean(st.maximized));
+        })
         .catch(() => {});
     }
 
@@ -493,7 +497,7 @@ export const App: React.FC = () => {
   const handleReloadExtension = () => {
     try {
       if (appVersion) {
-        window.sessionStorage.setItem(EXT_RELOAD_GUARD_KEY, appVersion);
+        window.localStorage.setItem(EXT_RELOAD_GUARD_KEY, appVersion);
       }
     } catch {
       // Ignore storage errors
@@ -527,7 +531,7 @@ export const App: React.FC = () => {
       : undefined;
 
   const serverPillClass =
-    gpuStatus === "ready"
+    gpuStatus === "ready" || gpuStatus === "busy"
       ? "pill-ready"
       : gpuStatus === "waking"
         ? "pill-waking"
@@ -535,9 +539,11 @@ export const App: React.FC = () => {
   const serverPillLabel =
     gpuStatus === "ready"
       ? "Server Connected"
-      : gpuStatus === "waking"
-        ? "Waking Server..."
-        : "Server Disconnected";
+      : gpuStatus === "busy"
+        ? "Server Busy"
+        : gpuStatus === "waking"
+          ? "Waking Server..."
+          : "Server Disconnected";
 
   const isUpdating =
     updateStatus?.state === "downloading" ||
@@ -551,7 +557,7 @@ export const App: React.FC = () => {
   const extReloadLoopBlocked = (() => {
     if (!appVersion) return false;
     try {
-      return window.sessionStorage.getItem(EXT_RELOAD_GUARD_KEY) === appVersion;
+      return window.localStorage.getItem(EXT_RELOAD_GUARD_KEY) === appVersion;
     } catch {
       return false;
     }
@@ -666,6 +672,7 @@ export const App: React.FC = () => {
 
       {activeCase.stage === "stage_a" && activeCase.stage_a && (
         <StageAReview
+          key={activeCase.case_id}
           caseData={activeCase}
           profile={profile}
           reconciliation={reconciliations[activeCase.case_id] ?? null}
@@ -678,6 +685,7 @@ export const App: React.FC = () => {
 
       {activeCase.stage === "stage_b" && activeCase.stage_b && (
         <StageBReview
+          key={activeCase.case_id}
           caseData={activeCase}
           profile={profile}
           hubConfig={hubConfig}
@@ -699,8 +707,8 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="app-shell">
-      {mode === "desktop" && !windowMaximized && (
+    <div className={`app-shell ${mode === "sidepanel" ? "mode-sidepanel" : "mode-desktop"}`}>
+      {mode === "desktop" && desktopControls && !windowMaximized && (
         <>
           {RESIZE_EDGES.map((edge) => (
             <div
@@ -803,7 +811,7 @@ export const App: React.FC = () => {
             </button>
           )}
 
-          {mode === "desktop" && (
+          {mode === "desktop" && desktopControls && (
             <div className="window-controls" aria-label="Window controls">
               <button
                 type="button"
@@ -965,6 +973,7 @@ export const App: React.FC = () => {
 
           <section className="pane">
             <PdfViewer
+              key={activeCase?.case_id ?? "empty"}
               documents={activeCase?.documents ?? []}
               focusTarget={focusTarget}
               onClearFocus={() => setFocusTarget(null)}

@@ -25,6 +25,7 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
   const [draftProfile, setDraftProfile] = useState<OfficerProfile>(profile);
   const [draftHub, setDraftHub] = useState<HubConfig>(hubConfig);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
   const handleClose = () => {
     onClose();
@@ -33,10 +34,13 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setSaveError("");
     try {
       await onSaveProfile(draftProfile);
       await onSaveHubConfig(draftHub);
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Failed to save settings.");
     } finally {
       setSaving(false);
     }
@@ -188,6 +192,8 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
             ))}
           </div>
         </div>
+
+        {saveError && <div className="flag-box flag-error">{saveError}</div>}
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <button type="button" onClick={handleClose}>
