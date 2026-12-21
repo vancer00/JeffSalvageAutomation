@@ -166,6 +166,11 @@ if ($SkipUiBuild) {
 # 2. Build standalone portable JeffAutomation.exe via PyInstaller
 Write-Host "[2/4] Packaging standalone JeffAutomation.exe..."
 Set-Location $RepoRoot
+$LegacyOnefileExe = Join-Path $RepoRoot "dist\JeffAutomation.exe"
+if (Test-Path $LegacyOnefileExe) {
+    Remove-Item -Force $LegacyOnefileExe
+    Write-Host "      Removed stale legacy root dist\JeffAutomation.exe (--onefile artifact)." -ForegroundColor Gray
+}
 Invoke-Checked "PyInstaller" { & $VenvPython -m PyInstaller --noconfirm --clean JeffAutomation.spec }
 
 # 3. Assemble JeffAutomation-OptiPlex staging bundle (--onedir for instant startup)

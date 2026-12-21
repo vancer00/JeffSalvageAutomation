@@ -52,3 +52,14 @@ Once the updater-enabled build (`v1.0.8`+) is installed in `C:\JeffAutomation\`,
 1. Whenever a new version is published on the 4080 server, an **`Update vX.Y.Z`** button appears in the top bar (or right-click the System Tray icon → **Check for Updates**).
 2. Click **`Update vX.Y.Z`** → **`Download & Install`**. The app downloads over the local network, verifies integrity, replaces the files safely, and restarts automatically (**all settings, portal mappings, and any open cases are preserved**).
 3. If the Chrome/Edge Side Panel shows **`Extension Update Ready — Reload`**, click **Reload** (and click the toolbar icon if the panel closes).
+
+---
+
+## Fast Startup Tips (Dell OptiPlex)
+- **Always install in `C:\JeffAutomation\`:** Never unzip `JeffAutomation-OptiPlex.zip` into `Downloads`, `Desktop`, `Documents`, or a `OneDrive`-synced folder.
+- **Keep only one pinned shortcut:** Make sure your taskbar/Desktop shortcut points to `C:\JeffAutomation\JeffAutomation.exe` (with the `_internal\` folder right next to it), not an older pre-`v1.0.5` single-file `.exe`.
+- **Optional one-time Windows Defender exclusion:** Because `JeffAutomation.exe` is unsigned and replaced during 1-click updates, Windows Defender can occasionally pause launch for 10–30+ seconds. To eliminate that pause, run PowerShell **as Administrator** once on the OptiPlex:
+  ```powershell
+  .\scripts\add-defender-exclusion.ps1 -InstallDir "C:\JeffAutomation"
+  ```
+- **Startup timing log (troubleshooting):** PII-free phase timings (including OS launch time) are recorded at `%LOCALAPPDATA%\JeffAutomation\logs\startup-timings.log`.
