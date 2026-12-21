@@ -138,6 +138,7 @@ export async function fetchPortalPayload(caseId: string): Promise<{
   case_id: string;
   stage: "stage_a" | "stage_b";
   flags: { field: string; severity: string; message: string; resolved: boolean }[];
+  date_formats?: Record<string, string>;
   pages: Record<string, Record<string, unknown>>;
 }> {
   return apiJson(`/api/cases/${encodeURIComponent(caseId)}/portal-payload`);

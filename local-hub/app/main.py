@@ -826,11 +826,21 @@ def create_hub_app(
             raise HTTPException(status_code=404, detail="Case not found")
         profile = store.load_officer_profile()
         cfg = store.load_hub_config()
+        # Keep canonical ISO dates in payload; content.js handles per-field/input formatting (#57)
+        iso_date_formats = {
+            k: "YYYY-MM-DD"
+            for k in (
+                "records_inspection_date",
+                "physical_inspection_date",
+                "lein_ncic_check_date",
+            )
+        }
         return {
             "case_id": case.case_id,
             "stage": case.stage,
             "flags": [f.model_dump(mode="json") for f in case.flags],
-            "pages": case.build_portal_payload(profile, date_formats=cfg.date_formats),
+            "date_formats": cfg.date_formats,
+            "pages": case.build_portal_payload(profile, date_formats=iso_date_formats),  # type: ignore[arg-type]
         }
 
     @app.post("/api/cases/{case_id}/assign-receipt", dependencies=[Depends(verify_local_token)])

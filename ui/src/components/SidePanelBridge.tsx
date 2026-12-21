@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { fetchPortalPayload, savePortalMappings } from "../api";
 import type { DateFormat, FieldMappingRecipe, InspectionCase, PortalMappings } from "../types";
 
@@ -109,10 +109,12 @@ declare global {
         };
       };
       scripting?: {
-        executeScript: (opts: {
+        executeScript: <T = unknown>(opts: {
           target: { tabId: number; allFrames?: boolean };
-          files: string[];
-        }) => Promise<unknown>;
+          files?: string[];
+          func?: (...args: unknown[]) => T | Promise<T>;
+          args?: unknown[];
+        }) => Promise<Array<{ frameId?: number; result?: T }>>;
       };
       permissions?: {
         request: (perms: { origins: string[] }) => Promise<boolean>;
@@ -135,7 +137,16 @@ interface TabSendResult {
   error?: string;
 }
 
-async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = false): Promise<TabSendResult> {
+function isPageInOtherStage(pageId: string, activeStage: "stage_a" | "stage_b"): boolean {
+  if (!pageId) return false;
+  if (activeStage === "stage_a") return pageId.startsWith("B");
+  return pageId.startsWith("A");
+}
+
+async function ensureAndSendAllFrames(
+  message: Record<string, unknown>,
+  allowRequestPerm = false
+): Promise<TabSendResult> {
   if (!window.chrome?.tabs) {
     return { ok: false, data: null, error: "Chrome/Edge extension API unavailable." };
   }
@@ -145,15 +156,76 @@ async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = fal
     return { ok: false, data: null, error: "No active browser tab found." };
   }
 
-  // First try sending directly to the already-injected content script
-  try {
-    const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<string, unknown>;
-    return { ok: true, data: resp ?? null };
-  } catch {
-    // Content script isn't loaded on this tab yet (e.g., tab was open before reload or different origin)
-  }
+  const runAcrossFrames = async (): Promise<TabSendResult | null> => {
+    if (!window.chrome?.scripting) return null;
+    try {
+      const results = await window.chrome.scripting.executeScript<Record<string, unknown> | null>({
+        target: { tabId: tab.id!, allFrames: true },
+        func: (msg: unknown) => {
+          const handler = (
+            window as unknown as {
+              __JEFF_AUTOMATION_HANDLE_MESSAGE__?: (m: unknown) => Promise<Record<string, unknown>>;
+            }
+          ).__JEFF_AUTOMATION_HANDLE_MESSAGE__;
+          if (typeof handler !== "function") return null;
+          return handler(msg);
+        },
+        args: [message]
+      });
+      const valid = results
+        .map((r) => r?.result)
+        .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"));
+      if (valid.length === 0) return null;
 
-  // Try injecting content.js dynamically across all frames without refreshing the user's session!
+      if (message.type === "FILL_VISIBLE_FIELDS") {
+        let totalFilled = 0;
+        const filledPages = new Set<string>();
+        let detectedPage = "";
+        let lastError = "";
+        for (const r of valid) {
+          if (r.ok) {
+            totalFilled += Number(r.filledCount ?? 0);
+            for (const pid of (r.filledPages as string[] | undefined) ?? []) {
+              if (pid) filledPages.add(pid);
+            }
+            if (!detectedPage && r.detectedPage) detectedPage = String(r.detectedPage);
+          } else if (r.error) {
+            lastError = String(r.error);
+          }
+        }
+        return {
+          ok: true,
+          data: {
+            ok: totalFilled > 0 || !lastError,
+            filledCount: totalFilled,
+            filledPages: Array.from(filledPages),
+            detectedPage: detectedPage || Array.from(filledPages)[0] || "",
+            ...(lastError && totalFilled === 0 ? { error: lastError } : {})
+          }
+        };
+      }
+
+      // For SYNC_MAPPINGS / PING: choose the frame with highest detection score
+      let best: Record<string, unknown> = valid[0];
+      let bestScore = Number(best.score ?? -1);
+      for (const r of valid.slice(1)) {
+        const sc = Number(r.score ?? -1);
+        if (sc > bestScore || (sc === bestScore && r.pageId && !best.pageId)) {
+          best = r;
+          bestScore = sc;
+        }
+      }
+      return { ok: true, data: best };
+    } catch {
+      return null;
+    }
+  };
+
+  // First try fast path if content script is already loaded across frames
+  const fastRes = await runAcrossFrames();
+  if (fastRes) return fastRes;
+
+  // Otherwise inject content.js dynamically across all frames (idempotent guard makes it safe)
   if (window.chrome.scripting) {
     try {
       await window.chrome.scripting.executeScript({
@@ -161,7 +233,6 @@ async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = fal
         files: ["src/content.js"]
       });
     } catch {
-      // Request optional host permission for this exact origin if triggered from a user click
       if (allowRequestPerm && tab.url && window.chrome.permissions) {
         try {
           const originPattern = `${new URL(tab.url).origin}/*`;
@@ -178,7 +249,75 @@ async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = fal
       }
     }
 
-    // Retry sending the message after injection
+    const afterInject = await runAcrossFrames();
+    if (afterInject) return afterInject;
+  }
+
+  // Fallback to chrome.tabs.sendMessage (e.g., if func execution blocked or mocked)
+  try {
+    const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<string, unknown>;
+    return { ok: true, data: resp ?? null };
+  } catch (err) {
+    return {
+      ok: false,
+      data: null,
+      error: `Could not attach to this tab (${tab.url ? new URL(tab.url).hostname : "unknown"}). Click "Connect Tab" or refresh the State portal tab once. (${String(err)})`
+    };
+  }
+}
+
+async function ensureAndSendToActiveTab(
+  message: Record<string, unknown>,
+  allowRequestPerm = false
+): Promise<TabSendResult> {
+  if (
+    message.type === "FILL_VISIBLE_FIELDS" ||
+    message.type === "SYNC_MAPPINGS" ||
+    message.type === "PING" ||
+    message.type === "CANCEL_PICK"
+  ) {
+    return ensureAndSendAllFrames(message, allowRequestPerm);
+  }
+  if (!window.chrome?.tabs) {
+    return { ok: false, data: null, error: "Chrome/Edge extension API unavailable." };
+  }
+  const tabs = await window.chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs[0];
+  if (tab?.id === undefined) {
+    return { ok: false, data: null, error: "No active browser tab found." };
+  }
+
+  // Try sending directly to the already-injected content script
+  try {
+    const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<string, unknown>;
+    return { ok: true, data: resp ?? null };
+  } catch {
+    // Content script isn't loaded yet
+  }
+
+  if (window.chrome.scripting) {
+    try {
+      await window.chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        files: ["src/content.js"]
+      });
+    } catch {
+      if (allowRequestPerm && tab.url && window.chrome.permissions) {
+        try {
+          const originPattern = `${new URL(tab.url).origin}/*`;
+          const granted = await window.chrome.permissions.request({ origins: [originPattern] });
+          if (granted) {
+            await window.chrome.scripting.executeScript({
+              target: { tabId: tab.id, allFrames: true },
+              files: ["src/content.js"]
+            });
+          }
+        } catch {
+          // Fall through
+        }
+      }
+    }
+
     try {
       const resp = (await window.chrome.tabs.sendMessage(tab.id, message)) as Record<
         string,
@@ -189,7 +328,7 @@ async function ensureAndSendToActiveTab(message: unknown, allowRequestPerm = fal
       return {
         ok: false,
         data: null,
-        error: `Could not attach to this tab (${tab.url ? new URL(tab.url).hostname : "unknown"}). Click "Connect Portal Tab" or refresh the State portal tab once. (${String(err)})`
+        error: `Could not attach to this tab (${tab.url ? new URL(tab.url).hostname : "unknown"}). Click "Connect Tab" or refresh the State portal tab once. (${String(err)})`
       };
     }
   }
@@ -218,6 +357,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   const [pickingAnchor, setPickingAnchor] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [statusIsError, setStatusIsError] = useState<boolean>(false);
+  const [needsMappingPrompt, setNeedsMappingPrompt] = useState<boolean>(false);
 
   const isExtensionEnv = Boolean(window.chrome?.tabs);
 
@@ -234,11 +374,25 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
 
   const handleFillPage = useCallback(
     async (targetPageId?: string, isAuto = false) => {
+      setNeedsMappingPrompt(false);
       if (!activeCase) {
         setStatusIsError(false);
         setStatusMsg("Select a vehicle case first.");
         return;
       }
+
+      // Guard against accidental cross-stage fill (e.g., Stage A case on a Stage B portal page)
+      const checkPage = targetPageId || detectedPage;
+      if (isPageInOtherStage(checkPage, activeCase.stage)) {
+        const expected = activeCase.stage === "stage_a" ? "Stage A (TR-13A)" : "Stage B (TR-13B)";
+        const actual = checkPage.startsWith("A") ? "Stage A" : "Stage B";
+        setStatusIsError(true);
+        setStatusMsg(
+          `Stage mismatch: portal shows ${actual} (${checkPage}), but the active case is ${expected}. Switch cases or navigate to the matching page.`
+        );
+        return;
+      }
+
       const stagePageIds =
         activeCase.stage === "stage_a"
           ? ["A1", "A2", "A3", "A4"]
@@ -253,12 +407,20 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
       }
 
       if (Object.keys(stageMappings).length === 0) {
+        setNeedsMappingPrompt(true);
         setStatusIsError(true);
         setStatusMsg(`No fields mapped for ${activeCase.stage === "stage_a" ? "Stage A" : "Stage B"} yet — open Map Fields.`);
         return;
       }
 
-      const payload = await fetchPortalPayload(activeCase.case_id);
+      let payload;
+      try {
+        payload = await fetchPortalPayload(activeCase.case_id);
+      } catch (err) {
+        setStatusIsError(true);
+        setStatusMsg(err instanceof Error ? err.message : "Failed to load portal payload.");
+        return;
+      }
       const unresolvedFlags = payload.flags.filter(
         (f) => !f.resolved && (f.severity === "error" || f.severity === "warning")
       );
@@ -281,7 +443,8 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           type: "FILL_VISIBLE_FIELDS",
           stage: activeCase.stage,
           stageMappings,
-          stageValues: payload.pages
+          stageValues: payload.pages,
+          dateFormats: payload.date_formats ?? {}
         },
         !isAuto
       );
@@ -294,11 +457,13 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           onDetectedPageChange(matchedPage);
         }
         if (filledCount === 0) {
+          setNeedsMappingPrompt(true);
           setStatusIsError(true);
           setStatusMsg(
             "No mapped fields visible on this screen — check Map Fields for this portal page."
           );
         } else {
+          setNeedsMappingPrompt(false);
           setStatusIsError(false);
           const pageLabel = matchedPage ? ` on ${matchedPage}` : "";
           setStatusMsg(`Filled ${filledCount} field(s)${pageLabel}. Review & click Next yourself.`);
@@ -332,6 +497,37 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
     }
   };
 
+  // Keep mutable values in refs so Chrome event listeners register once and never churn (#57)
+  const portalMappingsRef = useRef(portalMappings);
+  const autoFillOnLoadRef = useRef(autoFillOnLoad);
+  const activeCaseRef = useRef(activeCase);
+  const mapPageIdRef = useRef(mapPageId);
+  const handleFillPageRef = useRef(handleFillPage);
+  const onDetectedPageChangeRef = useRef(onDetectedPageChange);
+  const onMappingsUpdatedRef = useRef(onMappingsUpdated);
+
+  useEffect(() => {
+    portalMappingsRef.current = portalMappings;
+  }, [portalMappings]);
+  useEffect(() => {
+    autoFillOnLoadRef.current = autoFillOnLoad;
+  }, [autoFillOnLoad]);
+  useEffect(() => {
+    activeCaseRef.current = activeCase;
+  }, [activeCase]);
+  useEffect(() => {
+    mapPageIdRef.current = mapPageId;
+  }, [mapPageId]);
+  useEffect(() => {
+    handleFillPageRef.current = handleFillPage;
+  }, [handleFillPage]);
+  useEffect(() => {
+    onDetectedPageChangeRef.current = onDetectedPageChange;
+  }, [onDetectedPageChange]);
+  useEffect(() => {
+    onMappingsUpdatedRef.current = onMappingsUpdated;
+  }, [onMappingsUpdated]);
+
   useEffect(() => {
     if (!isExtensionEnv) return;
 
@@ -342,26 +538,36 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           setTabConnected(true);
           const pageId = String(msg.pageId || "");
           setDetectedPage(pageId);
-          if (pageId) {
-            onDetectedPageChange(pageId);
-            if (autoFillOnLoad && activeCase) {
-              await handleFillPage(pageId, true);
-            }
+          onDetectedPageChangeRef.current(pageId);
+          if (pageId && autoFillOnLoadRef.current && activeCaseRef.current) {
+            await handleFillPageRef.current(pageId, true);
           }
+        } else if (msg.type === "PICK_CANCELLED") {
+          setPickingField(null);
+          setPickingAnchor(false);
+          const isBlocked = msg.reason === "blocked_button";
+          setStatusIsError(isBlocked);
+          setStatusMsg(
+            isBlocked
+              ? "Blocked: cannot map a Submit/Next/Navigation button for safety."
+              : "Picker cancelled."
+          );
         } else if (msg.type === "FIELD_PICKED") {
+          const targetPageId = String(msg.pageId || mapPageIdRef.current);
           const field = String(msg.field || "");
           const recipe = msg.recipe as FieldMappingRecipe;
-          const pageOrigin = String(msg.origin || portalMappings.origin || "");
-          const existingPage = portalMappings.pages[mapPageId] ?? {
-            pageId: mapPageId,
+          const curMappings = portalMappingsRef.current;
+          const pageOrigin = String(msg.origin || curMappings.origin || "");
+          const existingPage = curMappings.pages[targetPageId] ?? {
+            pageId: targetPageId,
             anchorText: String(msg.headingHint || ""),
             fields: {}
           };
           const nextMappings: PortalMappings = {
             origin: pageOrigin,
             pages: {
-              ...portalMappings.pages,
-              [mapPageId]: {
+              ...curMappings.pages,
+              [targetPageId]: {
                 ...existingPage,
                 fields: {
                   ...existingPage.fields,
@@ -375,31 +581,33 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
             }
           };
           const saved = await savePortalMappings(nextMappings);
-          onMappingsUpdated(saved);
+          onMappingsUpdatedRef.current(saved);
           setPickingField(null);
           void ensureAndSendToActiveTab({ type: "CANCEL_PICK" }, false);
           setStatusIsError(false);
-          setStatusMsg(`Saved mapping: ${mapPageId}.${field}`);
+          setStatusMsg(`Saved mapping: ${targetPageId}.${field}`);
         } else if (msg.type === "ANCHOR_PICKED") {
+          const targetPageId = String(msg.pageId || mapPageIdRef.current);
           const anchorText = String(msg.anchorText || "");
-          const existingPage = portalMappings.pages[mapPageId] ?? {
-            pageId: mapPageId,
+          const curMappings = portalMappingsRef.current;
+          const existingPage = curMappings.pages[targetPageId] ?? {
+            pageId: targetPageId,
             fields: {}
           };
           const nextMappings: PortalMappings = {
-            ...portalMappings,
-            origin: String(msg.origin || portalMappings.origin || ""),
+            ...curMappings,
+            origin: String(msg.origin || curMappings.origin || ""),
             pages: {
-              ...portalMappings.pages,
-              [mapPageId]: { ...existingPage, anchorText }
+              ...curMappings.pages,
+              [targetPageId]: { ...existingPage, anchorText }
             }
           };
           const saved = await savePortalMappings(nextMappings);
-          onMappingsUpdated(saved);
+          onMappingsUpdatedRef.current(saved);
           setPickingAnchor(false);
           void ensureAndSendToActiveTab({ type: "CANCEL_PICK" }, false);
           setStatusIsError(false);
-          setStatusMsg(`Saved page anchor for ${mapPageId}: "${anchorText.slice(0, 40)}"`);
+          setStatusMsg(`Saved page anchor for ${targetPageId}: "${anchorText.slice(0, 40)}"`);
         }
       })();
       return false;
@@ -408,22 +616,26 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
     window.chrome?.runtime?.onMessage?.addListener(onMessage);
 
     const syncTab = () => {
-      void ensureAndSendToActiveTab({ type: "SYNC_MAPPINGS", mappings: portalMappings }, false).then(
-        (res) => {
-          setTabConnected(res.ok);
-          if (res.ok && res.data?.pageId) {
-            const pid = String(res.data.pageId);
-            setDetectedPage(pid);
-            onDetectedPageChange(pid);
-          }
+      void ensureAndSendToActiveTab(
+        { type: "SYNC_MAPPINGS", mappings: portalMappingsRef.current },
+        false
+      ).then((res) => {
+        setTabConnected(res.ok);
+        if (res.ok) {
+          const pid = String(res.data?.pageId || "");
+          setDetectedPage(pid);
+          onDetectedPageChangeRef.current(pid);
         }
-      );
+      });
     };
 
     syncTab();
 
-    const onTabUpdated = (_tabId: number, info: { status?: string; url?: string }) => {
-      if (info.status === "complete" || info.url) syncTab();
+    const onTabUpdated = (tabId: number, info: { status?: string; url?: string }) => {
+      if (info.status !== "complete" && !info.url) return;
+      void window.chrome?.tabs?.query({ active: true, currentWindow: true }).then((tabs) => {
+        if (tabs[0]?.id === tabId) syncTab();
+      });
     };
     const onTabActivated = () => syncTab();
 
@@ -435,10 +647,13 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
       window.chrome?.tabs?.onUpdated?.removeListener(onTabUpdated);
       window.chrome?.tabs?.onActivated?.removeListener(onTabActivated);
     };
-  }, [isExtensionEnv, portalMappings, autoFillOnLoad, activeCase, mapPageId, handleFillPage, onDetectedPageChange, onMappingsUpdated]);
+  }, [isExtensionEnv]);
 
   const startPicking = async (field: string) => {
-    const res = await ensureAndSendToActiveTab({ type: "START_FIELD_PICK", field }, true);
+    const res = await ensureAndSendToActiveTab(
+      { type: "START_FIELD_PICK", field, pageId: mapPageId },
+      true
+    );
     if (!res.ok) {
       setTabConnected(false);
       setPickingField(null);
@@ -578,7 +793,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span>{statusMsg}</span>
-            {statusIsError && isStreamlinedReady && statusMsg.includes("No fields mapped") && (
+            {statusIsError && isStreamlinedReady && needsMappingPrompt && (
               <button
                 type="button"
                 style={{ fontSize: 10, padding: "2px 6px" }}

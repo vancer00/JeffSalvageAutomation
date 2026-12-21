@@ -49,6 +49,10 @@
         "http://localhost/*",
         "file://*/*"
       ],
+      "exclude_matches": [
+        "http://127.0.0.1:47821/*",
+        "http://localhost:47821/*"
+      ],
       "all_frames": true,
       "js": [
         "src/content.js"

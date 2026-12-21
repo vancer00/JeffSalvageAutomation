@@ -26,7 +26,9 @@
   const FORBIDDEN_BUTTON_TEXT_RE = /\b(submit|next|continue|save|finish|confirm|proceed)\b/i;
 
   let currentMappings = { origin: "", pages: {} };
+  let syncedFromHub = false;
   let lastDetectedPageId = "";
+  let pageDetectTimer = null;
   let pickState = null; // { mode: "field" | "anchor", field?: string, pageId?: string }
   let highlightEl = null;
   let bannerEl = null;
@@ -44,7 +46,7 @@
   if (typeof chrome !== "undefined" && chrome.storage?.local) {
     try {
       chrome.storage.local.get(["jeff_portal_mappings"], (res) => {
-        if (res && res.jeff_portal_mappings && res.jeff_portal_mappings.pages) {
+        if (!syncedFromHub && res && res.jeff_portal_mappings && res.jeff_portal_mappings.pages) {
           currentMappings = res.jeff_portal_mappings;
           notifyDetectedPageIfChanged();
         }
@@ -77,6 +79,8 @@
     if (parentLabel && parentLabel.textContent) return parentLabel.textContent.trim();
     const prev = el.previousElementSibling;
     if (prev && prev.tagName === "LABEL" && prev.textContent) return prev.textContent.trim();
+    const next = el.nextElementSibling;
+    if (next && next.tagName === "LABEL" && next.textContent) return next.textContent.trim();
     return "";
   }
 
@@ -196,7 +200,8 @@
       observer.observe(document.documentElement, {
         childList: true,
         subtree: true,
-        attributes: true
+        attributes: true,
+        attributeFilter: ["disabled", "hidden", "style", "class", "aria-hidden"]
       });
       const timer = setTimeout(() => done(locateElement(recipe)), timeoutMs);
     });
@@ -217,6 +222,15 @@
     }
   }
 
+  function setNativeChecked(el, checked) {
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked");
+    if (descriptor && descriptor.set) {
+      descriptor.set.call(el, Boolean(checked));
+    } else {
+      el.checked = Boolean(checked);
+    }
+  }
+
   function dispatchFrameworkEvents(el) {
     el.dispatchEvent(new Event("focus", { bubbles: true }));
     el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -224,19 +238,37 @@
     el.dispatchEvent(new Event("blur", { bubbles: true }));
   }
 
-  function formatDateValue(rawVal, dateFormat) {
+  function formatDateValue(rawVal, dateFormat, el) {
     const str = String(rawVal ?? "").trim();
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
-    if (!m || !dateFormat) return str;
-    const [, y, mm, dd] = m;
-    if (dateFormat === "DD-MM-YYYY") return `${dd}-${mm}-${y}`;
-    if (dateFormat === "MM/DD/YYYY") return `${mm}/${dd}/${y}`;
-    if (dateFormat === "MM-DD-YYYY") return `${mm}-${dd}-${y}`;
-    return str;
+    const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(str);
+    if (!m) return str;
+    const y = m[1];
+    const mm = m[2].padStart(2, "0");
+    const dd = m[3].padStart(2, "0");
+    const iso = `${y}-${mm}-${dd}`;
+    // Native HTML <input type="date"> strictly requires canonical ISO YYYY-MM-DD (#57)
+    if (el && el.tagName && el.tagName.toUpperCase() === "INPUT") {
+      const inputType = (el.getAttribute("type") || "").toLowerCase();
+      if (inputType === "date") return iso;
+    }
+    const fmt = dateFormat || "DD-MM-YYYY";
+    if (fmt === "DD-MM-YYYY") return `${dd}-${mm}-${y}`;
+    if (fmt === "MM/DD/YYYY") return `${mm}/${dd}/${y}`;
+    if (fmt === "MM-DD-YYYY") return `${mm}-${dd}-${y}`;
+    if (fmt === "YYYY-MM-DD") return iso;
+    return iso;
   }
 
-  function applyValueToElement(el, rawValue, recipe) {
-    if (!el || isForbiddenSubmitOrNavElement(el)) return false;
+  function matchesBooleanOption(desiredBool, candidateText) {
+    const norm = String(candidateText ?? "").trim().toLowerCase();
+    if (desiredBool) {
+      return norm === "yes" || norm === "true" || norm === "y" || norm === "1" || norm.startsWith("yes ");
+    }
+    return norm === "no" || norm === "false" || norm === "n" || norm === "0" || norm.startsWith("no ");
+  }
+
+  function applyValueToElement(el, rawValue, recipe, defaultDateFormats) {
+    if (!el || isForbiddenSubmitOrNavElement(el) || el.disabled) return false;
     if (rawValue === undefined || rawValue === null) return false;
 
     const tag = el.tagName.toUpperCase();
@@ -245,19 +277,26 @@
     // Radio group (e.g., Yes/No or Business/Individual)
     if (tag === "INPUT" && type === "radio") {
       const desired =
-        typeof rawValue === "boolean" ? (rawValue ? "yes" : "no") : String(rawValue).trim().toLowerCase();
-      const groupName = el.getAttribute("name") || recipe.name;
+        typeof rawValue === "boolean"
+          ? rawValue
+            ? "yes"
+            : "no"
+          : String(rawValue).trim().toLowerCase();
+      const groupName = el.getAttribute("name") || (recipe && recipe.name) || "";
       const radios = groupName
         ? Array.from(document.querySelectorAll(`input[type="radio"][name="${CSS.escape(groupName)}"]`))
         : [el];
 
       for (const r of radios) {
+        if (r.disabled) continue;
         const valNorm = (r.value || "").trim().toLowerCase();
         const lblNorm = findLabelTextForElement(r).toLowerCase();
-        const isYesMatch = desired === "yes" && (valNorm === "yes" || valNorm === "true" || valNorm === "y" || valNorm === "1" || lblNorm === "yes");
-        const isNoMatch = desired === "no" && (valNorm === "no" || valNorm === "false" || valNorm === "n" || valNorm === "0" || lblNorm === "no");
-        if (valNorm === desired || lblNorm === desired || isYesMatch || isNoMatch) {
-          r.checked = true;
+        const isBoolHit =
+          typeof rawValue === "boolean" &&
+          (matchesBooleanOption(rawValue, valNorm) || matchesBooleanOption(rawValue, lblNorm));
+        if (valNorm === desired || lblNorm === desired || isBoolHit) {
+          if (r.checked) return true;
+          setNativeChecked(r, true);
           r.click();
           dispatchFrameworkEvents(r);
           return true;
@@ -266,25 +305,34 @@
       return false;
     }
 
-    // Checkbox
+    // Checkbox (native setter ensures React controlled checkboxes trigger onChange)
     if (tag === "INPUT" && type === "checkbox") {
       const checked = Boolean(rawValue);
       if (el.checked !== checked) {
-        el.checked = checked;
-        dispatchFrameworkEvents(el);
+        setNativeChecked(el, checked);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new Event("blur", { bubbles: true }));
       }
       return true;
     }
 
-    // Select dropdown
+    // Select dropdown (including boolean Yes/No selects)
     if (tag === "SELECT") {
-      const desired = String(rawValue).trim().toLowerCase();
-      if (!desired) return false;
       const options = Array.from(el.options);
-      const match =
-        options.find((o) => o.value.trim().toLowerCase() === desired) ||
-        options.find((o) => (o.textContent || "").trim().toLowerCase() === desired) ||
-        options.find((o) => (o.textContent || "").trim().toLowerCase().startsWith(desired));
+      let match = null;
+      if (typeof rawValue === "boolean") {
+        match =
+          options.find((o) => matchesBooleanOption(rawValue, o.value)) ||
+          options.find((o) => matchesBooleanOption(rawValue, o.textContent));
+      } else {
+        const desired = String(rawValue).trim().toLowerCase();
+        if (!desired) return false;
+        match =
+          options.find((o) => o.value.trim().toLowerCase() === desired) ||
+          options.find((o) => (o.textContent || "").trim().toLowerCase() === desired) ||
+          options.find((o) => (o.textContent || "").trim().toLowerCase().startsWith(desired));
+      }
       if (match) {
         setNativeValue(el, match.value);
         dispatchFrameworkEvents(el);
@@ -294,13 +342,22 @@
     }
 
     // Standard text / tel / number / date / textarea
-    const formatted = recipe.dateFormat ? formatDateValue(rawValue, recipe.dateFormat) : String(rawValue);
+    const fieldName = recipe && recipe.field;
+    const effectiveDateFormat =
+      (recipe && recipe.dateFormat) ||
+      (defaultDateFormats && fieldName && defaultDateFormats[fieldName]) ||
+      "";
+    const formatted = effectiveDateFormat
+      ? formatDateValue(rawValue, effectiveDateFormat, el)
+      : /^\d{4}-\d{2}-\d{2}$/.test(String(rawValue).trim()) && type === "date"
+        ? String(rawValue).trim()
+        : String(rawValue);
     setNativeValue(el, formatted);
     dispatchFrameworkEvents(el);
     return true;
   }
 
-  async function fillWizardPage(pageMapping, values) {
+  async function fillWizardPage(pageMapping, values, defaultDateFormats) {
     const fieldEntries = Object.entries(pageMapping.fields || {});
     if (!fieldEntries.length) return { ok: false, filledCount: 0, error: "No mapped fields" };
 
@@ -314,7 +371,7 @@
     for (const [fieldName, recipe] of parentEntries) {
       if (!(fieldName in values)) continue;
       const el = await waitForElement(recipe, 500);
-      if (el && applyValueToElement(el, values[fieldName], recipe)) {
+      if (el && applyValueToElement(el, values[fieldName], recipe, defaultDateFormats)) {
         filledCount += 1;
       }
     }
@@ -325,7 +382,7 @@
       const val = values[fieldName];
       if (val === "" || val === null || val === undefined) continue;
       const el = await waitForElement(recipe, parentEntries.length > 0 ? 1000 : 250);
-      if (el && applyValueToElement(el, val, recipe)) {
+      if (el && applyValueToElement(el, val, recipe, defaultDateFormats)) {
         filledCount += 1;
       }
     }
@@ -333,7 +390,7 @@
     return { ok: true, filledCount };
   }
 
-  async function fillVisibleFields(stageMappings, stageValues) {
+  async function fillVisibleFields(stageMappings, stageValues, defaultDateFormats) {
     const pageEntries = Object.entries(stageMappings || {});
     if (!pageEntries.length) {
       return { ok: false, filledCount: 0, error: "No mapped fields for this stage yet." };
@@ -350,7 +407,7 @@
       for (const [fieldName, recipe] of fields) {
         if (!CONDITIONAL_PARENT_FIELDS.has(fieldName) || !(fieldName in values)) continue;
         const el = locateElement(recipe);
-        if (el && !el.disabled && applyValueToElement(el, values[fieldName], recipe)) {
+        if (el && !el.disabled && applyValueToElement(el, values[fieldName], recipe, defaultDateFormats)) {
           filledCount += 1;
           filledPages.add(pageId);
           triggeredPages.add(pageId);
@@ -358,7 +415,7 @@
       }
     }
 
-    // 2. Fill all currently visible child/standard fields across the stage (waiting briefly on triggered pages)
+    // 2. Fill all currently visible child/standard fields across the stage
     for (const [pageId, pageMapping] of pageEntries) {
       const values = (stageValues && stageValues[pageId]) || {};
       const fields = Object.entries((pageMapping && pageMapping.fields) || {});
@@ -368,7 +425,7 @@
         const val = values[fieldName];
         if (val === "" || val === null || val === undefined) continue;
         const el = pageTriggered ? await waitForElement(recipe, 900) : locateElement(recipe);
-        if (el && !el.disabled && applyValueToElement(el, val, recipe)) {
+        if (el && !el.disabled && applyValueToElement(el, val, recipe, defaultDateFormats)) {
           filledCount += 1;
           filledPages.add(pageId);
         }
@@ -385,7 +442,7 @@
     };
   }
 
-  function detectActiveWizardPage(pagesOverride) {
+  function detectActiveWizardPageScore(pagesOverride) {
     const pages = pagesOverride || currentMappings.pages || {};
     const visibleText = (document.body?.innerText || "").toLowerCase();
     const urlStr = window.location.href.toLowerCase();
@@ -396,14 +453,21 @@
     for (const [pageId, spec] of Object.entries(pages)) {
       if (!spec) continue;
       const recipes = Object.values(spec.fields || {});
-      const visibleCount = recipes.filter((r) => locateElement(r) !== null).length;
+      // Weight exact ID matches higher than fallback name/label matches so A3/B3 don't tie (#57)
+      let fieldScore = 0;
+      for (const r of recipes) {
+        if (!r) continue;
+        const el = locateElement(r);
+        if (!el) continue;
+        const exactIdHit = Boolean(r.id && el.id === r.id);
+        fieldScore += exactIdHit ? 120 : 100;
+      }
       const anchor = (spec.anchorText || "").trim().toLowerCase();
       const urlFrag = (spec.urlFragment || "").trim().toLowerCase();
       const anchorHit = Boolean(anchor && visibleText.includes(anchor));
       const urlHit = Boolean(urlFrag && urlStr.includes(urlFrag));
 
-      // Visible mapped inputs on screen are the strongest signal (prevents shared headers masking A2-A4)
-      let score = visibleCount * 100;
+      let score = fieldScore;
       if (anchorHit) score += 10;
       if (urlHit) score += 15;
 
@@ -412,18 +476,30 @@
         bestPage = pageId;
       }
     }
-    return bestPage;
+    return { pageId: bestPage, score: bestScore };
+  }
+
+  function detectActiveWizardPage(pagesOverride) {
+    return detectActiveWizardPageScore(pagesOverride).pageId;
   }
 
   function notifyDetectedPageIfChanged() {
     const detected = detectActiveWizardPage();
-    if (detected && detected !== lastDetectedPageId) {
+    if (detected !== lastDetectedPageId) {
       lastDetectedPageId = detected;
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
         chrome.runtime.sendMessage({ type: "WIZARD_PAGE_DETECTED", pageId: detected }).catch(() => {});
       }
     }
     return detected;
+  }
+
+  function scheduleNotifyDetectedPage() {
+    if (pageDetectTimer !== null) clearTimeout(pageDetectTimer);
+    pageDetectTimer = setTimeout(() => {
+      pageDetectTimer = null;
+      notifyDetectedPageIfChanged();
+    }, 150);
   }
 
   // Point-and-Click Picker UI
@@ -448,7 +524,15 @@
   }
 
   function onPickKeydown(e) {
-    if (e.key === "Escape") stopPicker();
+    if (e.key === "Escape" && pickState) {
+      const pageId = pickState.pageId;
+      stopPicker();
+      if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime
+          .sendMessage({ type: "PICK_CANCELLED", pageId, reason: "cancelled" })
+          .catch(() => {});
+      }
+    }
   }
 
   function resolvePickInputTarget(target) {
@@ -496,6 +580,15 @@
 
     const inputEl = resolvePickInputTarget(target);
     if (isForbiddenSubmitOrNavElement(inputEl)) {
+      if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime
+          .sendMessage({
+            type: "PICK_CANCELLED",
+            pageId: state.pageId,
+            reason: "blocked_button"
+          })
+          .catch(() => {});
+      }
       return;
     }
     const heading = document.querySelector("h1, h2, h3");
@@ -503,6 +596,7 @@
     chrome.runtime
       .sendMessage({
         type: "FIELD_PICKED",
+        pageId: state.pageId,
         field: state.field,
         recipe,
         origin: window.location.origin,
@@ -540,74 +634,90 @@
     document.addEventListener("keydown", onPickKeydown, true);
   }
 
-  // Watch DOM & URL transitions for automatic wizard step detection
+  // Watch DOM & URL transitions for automatic wizard step detection (debounced)
   if (typeof MutationObserver !== "undefined" && document.documentElement) {
-    const pageObserver = new MutationObserver(() => notifyDetectedPageIfChanged());
+    const pageObserver = new MutationObserver(() => scheduleNotifyDetectedPage());
     pageObserver.observe(document.documentElement, { childList: true, subtree: true });
-    window.addEventListener("hashchange", () => notifyDetectedPageIfChanged());
-    window.addEventListener("popstate", () => notifyDetectedPageIfChanged());
+    window.addEventListener("hashchange", () => scheduleNotifyDetectedPage());
+    window.addEventListener("popstate", () => scheduleNotifyDetectedPage());
+  }
+
+  async function handleExtensionMessage(msg) {
+    if (!msg || !msg.type) return { ok: false };
+    if (msg.type === "PING") {
+      const scored = detectActiveWizardPageScore();
+      return {
+        ok: true,
+        isTop: window === window.top,
+        origin: window.location.origin,
+        pageId: scored.pageId,
+        score: scored.score
+      };
+    }
+    if (msg.type === "CANCEL_PICK") {
+      stopPicker();
+      return { ok: true };
+    }
+    if (msg.type === "SYNC_MAPPINGS") {
+      syncedFromHub = true;
+      currentMappings = msg.mappings || { origin: "", pages: {} };
+      persistMappingsLocal(currentMappings);
+      const scored = detectActiveWizardPageScore();
+      lastDetectedPageId = scored.pageId;
+      return { ok: true, pageId: scored.pageId, score: scored.score };
+    }
+    if (msg.type === "START_FIELD_PICK") {
+      startPicker(
+        { mode: "field", field: msg.field, pageId: msg.pageId },
+        `JeffAutomation Mapper: Click the "${msg.field}" field on this page (Esc to cancel)`
+      );
+      return { ok: true };
+    }
+    if (msg.type === "START_ANCHOR_PICK") {
+      startPicker(
+        { mode: "anchor", pageId: msg.pageId },
+        `JeffAutomation Mapper: Click the unique heading for ${msg.pageId} (Esc to cancel)`
+      );
+      return { ok: true };
+    }
+    if (msg.type === "FILL_WIZARD_PAGE") {
+      return fillWizardPage(msg.mapping, msg.values || {}, msg.dateFormats || {});
+    }
+    if (msg.type === "FILL_VISIBLE_FIELDS") {
+      if (msg.stageMappings) {
+        syncedFromHub = true;
+        currentMappings = {
+          ...currentMappings,
+          pages: { ...(currentMappings.pages || {}), ...msg.stageMappings }
+        };
+        persistMappingsLocal(currentMappings);
+      }
+      return fillVisibleFields(
+        msg.stageMappings || {},
+        msg.stageValues || {},
+        msg.dateFormats || {}
+      );
+    }
+    return { ok: false };
+  }
+
+  if (typeof window !== "undefined") {
+    window.__JEFF_AUTOMATION_HANDLE_MESSAGE__ = handleExtensionMessage;
   }
 
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (!msg || !msg.type) return false;
-      if (msg.type === "PING") {
-        sendResponse({
-          ok: true,
-          isTop: window === window.top,
-          origin: window.location.origin,
-          pageId: detectActiveWizardPage()
-        });
-        return false;
-      }
-      if (msg.type === "CANCEL_PICK") {
-        stopPicker();
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (msg.type === "SYNC_MAPPINGS") {
-        currentMappings = msg.mappings || { origin: "", pages: {} };
-        persistMappingsLocal(currentMappings);
-        const pageId = notifyDetectedPageIfChanged();
-        sendResponse({ ok: true, pageId });
-        return false;
-      }
-      if (msg.type === "START_FIELD_PICK") {
-        startPicker(
-          { mode: "field", field: msg.field },
-          `JeffAutomation Mapper: Click the "${msg.field}" field on this page (Esc to cancel)`
-        );
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (msg.type === "START_ANCHOR_PICK") {
-        startPicker(
-          { mode: "anchor", pageId: msg.pageId },
-          `JeffAutomation Mapper: Click the unique heading for ${msg.pageId} (Esc to cancel)`
-        );
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (msg.type === "FILL_WIZARD_PAGE") {
-        fillWizardPage(msg.mapping, msg.values || {})
+      if (msg.type === "FILL_WIZARD_PAGE" || msg.type === "FILL_VISIBLE_FIELDS") {
+        handleExtensionMessage(msg)
           .then((res) => sendResponse(res))
           .catch((err) => sendResponse({ ok: false, error: String(err) }));
         return true; // Async response
       }
-      if (msg.type === "FILL_VISIBLE_FIELDS") {
-        if (msg.stageMappings) {
-          currentMappings = {
-            ...currentMappings,
-            pages: { ...(currentMappings.pages || {}), ...msg.stageMappings }
-          };
-          persistMappingsLocal(currentMappings);
-        }
-        fillVisibleFields(msg.stageMappings || {}, msg.stageValues || {})
-          .then((res) => sendResponse(res))
-          .catch((err) => sendResponse({ ok: false, error: String(err) }));
-        return true; // Async response
-      }
-      return false;
+      handleExtensionMessage(msg)
+        .then((res) => sendResponse(res))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
     });
   }
 
@@ -617,9 +727,14 @@
       isForbiddenSubmitOrNavElement,
       buildSelectorRecipe,
       locateElement,
+      applyValueToElement,
+      formatDateValue,
       fillWizardPage,
+      fillVisibleFields,
       detectActiveWizardPage,
+      detectActiveWizardPageScore,
       setMappings: (m) => {
+        syncedFromHub = true;
         currentMappings = m;
       }
     };

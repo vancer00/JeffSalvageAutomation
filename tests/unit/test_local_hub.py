@@ -579,3 +579,16 @@ def test_patch_validation_error_returns_422_without_mutating_case(tmp_path: Path
         assert bad.status_code == 422
         state = client.get("/api/state").json()
         assert state["cases"][0]["display_label"] != "SHOULD NOT STICK"
+
+        # Canonical ISO date format in portal-payload + date_formats map for content.js (#57)
+        ok_patch = client.patch(
+            f"/api/cases/{cid}",
+            json={"stage_b": {"records_inspection_date": "2026-12-10"}},
+        )
+        assert ok_patch.status_code == 200
+        payload_resp = client.get(f"/api/cases/{cid}/portal-payload")
+        assert payload_resp.status_code == 200
+        pj = payload_resp.json()
+        assert pj["pages"]["B2"]["records_inspection_date"] == "2026-12-10"
+        assert "date_formats" in pj
+        assert pj["date_formats"]["records_inspection_date"] == "DD-MM-YYYY"
