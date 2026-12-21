@@ -201,6 +201,7 @@ def main() -> int:
         tray_menu,
     )
     controller.attach_tray(tray_icon)
+    updater.set_menu_refresh_callback(tray_icon.update_menu)
     tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
     tray_thread.start()
 

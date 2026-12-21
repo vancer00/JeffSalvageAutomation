@@ -26,11 +26,17 @@ Write-Host "=== JeffAutomation 4080 Inference Worker Setup ===" -ForegroundColor
 # 1. Virtual environment & dependencies
 if (-not (Test-Path $VenvPython)) {
     Write-Host "[1/5] Creating Python .venv..."
+    $global:LASTEXITCODE = 0
     python -m venv (Join-Path $RepoRoot ".venv")
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create Python virtual environment." }
 }
 Write-Host "[1/5] Installing shared package + inference-worker dependencies..."
+$global:LASTEXITCODE = 0
 & $VenvPython -m pip install -q -e $RepoRoot
+if ($LASTEXITCODE -ne 0) { throw "Failed to install shared package (-e .)." }
+$global:LASTEXITCODE = 0
 & $VenvPython -m pip install -q -r (Join-Path $RepoRoot "inference-worker\requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "Failed to install inference-worker requirements." }
 
 # 2. Verify Ollama & vision model
 Write-Host "[2/5] Checking Ollama & qwen3-vl:4b-instruct..."
@@ -45,24 +51,32 @@ if (-not $OllamaExe -or -not (Test-Path $OllamaExe)) {
     Write-Host "  Found Ollama: $OllamaExe"
 }
 
-# 3. Ensure .env with strong random bearer token + 3m keep-alive
+# 3. Ensure .env with strong random bearer token (UTF-8 no BOM)
 Write-Host "[3/5] Configuring .env with strong random INFERENCE_AUTH_TOKEN..."
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
 }
-$envLines = Get-Content $EnvFile
-$tokenLine = $envLines | Where-Object { $_ -match '^INFERENCE_AUTH_TOKEN=' }
-$needsToken = (-not $tokenLine) -or ($tokenLine -match 'replace-with-random-shared-secret')
+$envLines = @(Get-Content $EnvFile)
+$tokenLine = $envLines | Where-Object { $_ -match '^INFERENCE_AUTH_TOKEN=' } | Select-Object -First 1
+$needsToken = (-not $tokenLine) -or ($tokenLine -match '^INFERENCE_AUTH_TOKEN=\s*$') -or ($tokenLine -match 'replace-with-random-shared-secret')
 if ($needsToken) {
     $bytes = New-Object byte[] 32
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
     $newToken = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
     if ($tokenLine) {
-        $envLines = $envLines -replace '^INFERENCE_AUTH_TOKEN=.*', "INFERENCE_AUTH_TOKEN=$newToken"
+        $envLines = @($envLines | ForEach-Object {
+            if ($_ -match '^INFERENCE_AUTH_TOKEN=') { "INFERENCE_AUTH_TOKEN=$newToken" } else { $_ }
+        })
     } else {
         $envLines += "INFERENCE_AUTH_TOKEN=$newToken"
     }
-    Set-Content -Path $EnvFile -Value $envLines -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($EnvFile, [string[]]$envLines, $utf8NoBom)
     Write-Host "  Generated new 256-bit INFERENCE_AUTH_TOKEN in .env" -ForegroundColor Green
 } else {
     Write-Host "  Existing INFERENCE_AUTH_TOKEN preserved in .env"
@@ -71,23 +85,27 @@ if ($needsToken) {
 # 4. Register silent Windows Scheduled Task at logon
 if (-not $SkipScheduledTask) {
     Write-Host "[4/5] Registering silent Windows Scheduled Task 'JeffAutomation-4080-Worker'..."
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File `"$StartScript`""
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask `
-        -TaskName "JeffAutomation-4080-Worker" `
-        -Action $action `
-        -Trigger $trigger `
-        -Settings $settings `
-        -Description "Stateless RAM-only JeffAutomation RTX 4080 Vision Worker (LAN port 47822)" `
-        -Force | Out-Null
-    Write-Host "  Scheduled Task registered." -ForegroundColor Green
+    try {
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" `
+            -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File `"$StartScript`""
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 1)
+        Register-ScheduledTask `
+            -TaskName "JeffAutomation-4080-Worker" `
+            -Action $action `
+            -Trigger $trigger `
+            -Settings $settings `
+            -Description "Stateless RAM-only JeffAutomation RTX 4080 Vision Worker (LAN port 47822)" `
+            -Force | Out-Null
+        Write-Host "  Scheduled Task registered." -ForegroundColor Green
+    } catch {
+        Write-Warning "Could not register Scheduled Task (try running as Administrator): $($_.Exception.Message)"
+    }
 }
 
 # 5. LAN-only Firewall Rule (requires Elevation if not already Admin)

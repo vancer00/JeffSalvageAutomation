@@ -1,20 +1,49 @@
 <#
 .SYNOPSIS
     One-click launcher/restarter for the JeffAutomation 4080 Inference Server.
-    Stops any running worker on port 47822, launches a fresh background worker,
-    verifies http://127.0.0.1:47822/health, and auto-closes on success.
+    Stops any Scheduled Task / running worker on WORKER_PORT, launches a fresh
+    background worker, verifies http://127.0.0.1:<port>/health, and auto-closes.
 #>
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $StartScript = Join-Path $PSScriptRoot "start-4080-worker.ps1"
-$Port = 47822
+
+# Load .env cleanly so custom WORKER_PORT / WORKER_LOG_DIR are honored
+$EnvFile = Join-Path $RepoRoot ".env"
+if (Test-Path $EnvFile) {
+    Get-Content $EnvFile | ForEach-Object {
+        $line = $_.Trim()
+        if (-not $line -or $line.StartsWith("#")) { return }
+        $idx = $line.IndexOf("=")
+        if ($idx -lt 1) { return }
+        $key = $line.Substring(0, $idx).Trim()
+        $val = $line.Substring($idx + 1).Trim()
+        if (($val.StartsWith('"') -and $val.EndsWith('"') -and $val.Length -ge 2) -or
+            ($val.StartsWith("'") -and $val.EndsWith("'") -and $val.Length -ge 2)) {
+            $val = $val.Substring(1, $val.Length - 2)
+        } else {
+            $hashIdx = $val.IndexOf(" #")
+            if ($hashIdx -ge 0) { $val = $val.Substring(0, $hashIdx).Trim() }
+        }
+        if ($key -and -not [Environment]::GetEnvironmentVariable($key, "Process")) {
+            [Environment]::SetEnvironmentVariable($key, $val, "Process")
+        }
+    }
+}
+
+$Port = if ($env:WORKER_PORT) { [int]$env:WORKER_PORT } else { 47822 }
 
 Write-Host ""
 Write-Host "=== JeffAutomation 4080 Server Launcher ===" -ForegroundColor Cyan
 
-# 1. Stop any existing worker process cleanly so code/prompt updates take effect
+# 1. Stop Scheduled Task (prevents auto-restart collision) and any existing worker process
 Write-Host "[1/3] Stopping any existing worker on port $Port..."
+try {
+    Stop-ScheduledTask -TaskName "JeffAutomation-4080-Worker" -ErrorAction SilentlyContinue
+} catch {
+    # Ignore if Scheduled Task is not registered
+}
 try {
     $existing = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like "*uvicorn*" -and $_.CommandLine -like "*$Port*" }
@@ -26,10 +55,11 @@ try {
 }
 Start-Sleep -Milliseconds 600
 
-# 2. Launch worker silently in the background (detached so closing this window keeps it alive)
+# 2. Launch worker silently in the background (properly quoted for paths containing spaces)
 Write-Host "[2/3] Starting background inference worker..."
+$quotedStart = "`"$StartScript`""
 Start-Process -FilePath "powershell.exe" `
-    -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "RemoteSigned", "-File", $StartScript) `
+    -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "RemoteSigned", "-File", $quotedStart) `
     -WorkingDirectory $RepoRoot `
     -WindowStyle Hidden
 
@@ -52,9 +82,22 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 
 if ($healthy) {
-    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } |
-        Select-Object -First 1).IPAddress
+    $lanIp = $null
+    try {
+        $physNics = Get-NetAdapter -ErrorAction SilentlyContinue |
+            Where-Object { $_.Status -eq "Up" -and $_.HardwareInterface -eq $true }
+        foreach ($nic in $physNics) {
+            $candidate = (Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
+                Select-Object -First 1).IPAddress
+            if ($candidate) {
+                $lanIp = $candidate
+                break
+            }
+        }
+    } catch {
+        $lanIp = $null
+    }
     $logDir = $env:WORKER_LOG_DIR
     if (-not $logDir) {
         $logDir = Join-Path $env:LOCALAPPDATA "JeffAutomationServer\logs"

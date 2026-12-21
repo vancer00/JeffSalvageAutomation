@@ -30,21 +30,36 @@ jobs:
           cache-dependency-path: "ui/package-lock.json"
 
       - name: Install Python dependencies
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
           python -m pip install -r local-hub/requirements.txt -r inference-worker/requirements.txt -r desktop-app/requirements.txt pyinstaller
 
       - name: Install & build offline UI (Desktop + Side Panel)
         working-directory: ui
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           npm ci
           npm run build
           npm run build:sidepanel
 
-      - name: Run Ruff lint & Pytest suite (including Zero-Bleed Security Audit)
+      - name: Run Ruff lint
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           ruff check .
+
+      - name: Run Pytest suite (including Zero-Bleed Security Audit)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           pytest -v
 
       - name: Build standalone portable JeffAutomation-OptiPlex.zip

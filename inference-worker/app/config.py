@@ -36,6 +36,26 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def _parse_int(raw: str | None, default: int) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default
+    try:
+        return int(cleaned)
+    except ValueError:
+        return default
+
+
+def _parse_float(raw: str | None, default: float) -> float:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
+
+
 def _parse_log_format(raw: str | None) -> LogFormat:
     val = (raw or "both").strip().lower()
     if val in {"jsonl", "csv", "both"}:
@@ -68,17 +88,20 @@ class WorkerSettings:
         raw_log = (os.getenv("WORKER_LOG_DIR") or "").strip()
         log_dir = Path(raw_log).expanduser() if raw_log else default_logs_dir()
         return cls(
-            worker_host=os.getenv("WORKER_HOST", "0.0.0.0"),
-            worker_port=int(os.getenv("WORKER_PORT", "47822")),
-            auth_token=os.getenv("INFERENCE_AUTH_TOKEN", ""),
-            ollama_host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/"),
-            ollama_vision_model=os.getenv("OLLAMA_VISION_MODEL", "qwen3-vl:4b-instruct"),
-            ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "10m"),
-            ollama_timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
+            worker_host=(os.getenv("WORKER_HOST") or "0.0.0.0").strip() or "0.0.0.0",
+            worker_port=_parse_int(os.getenv("WORKER_PORT"), 47822),
+            auth_token=(os.getenv("INFERENCE_AUTH_TOKEN") or "").strip(),
+            ollama_host=(os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/"),
+            ollama_vision_model=(
+                (os.getenv("OLLAMA_VISION_MODEL") or "qwen3-vl:4b-instruct").strip()
+                or "qwen3-vl:4b-instruct"
+            ),
+            ollama_keep_alive=(os.getenv("OLLAMA_KEEP_ALIVE") or "10m").strip() or "10m",
+            ollama_timeout_seconds=max(5.0, _parse_float(os.getenv("OLLAMA_TIMEOUT_SECONDS"), 120)),
             releases_dir=rel_dir,
             page_log_enabled=_parse_bool(os.getenv("WORKER_PAGE_LOG_ENABLED"), True),
             page_log_dir=log_dir,
             page_log_format=_parse_log_format(os.getenv("WORKER_LOG_FORMAT")),
-            page_log_retention_days=max(0, int(os.getenv("WORKER_LOG_RETENTION_DAYS", "30"))),
-            slow_page_ms=max(100, int(os.getenv("WORKER_SLOW_PAGE_MS", "10000"))),
+            page_log_retention_days=max(0, _parse_int(os.getenv("WORKER_LOG_RETENTION_DAYS"), 30)),
+            slow_page_ms=max(100, _parse_int(os.getenv("WORKER_SLOW_PAGE_MS"), 10000)),
         )

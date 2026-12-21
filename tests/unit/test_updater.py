@@ -433,4 +433,89 @@ def test_powershell_swapper_clean_swap_and_rollback(tmp_path: Path) -> None:
     assert proc_fail.returncode != 0
     assert (install_dir / "JeffAutomation.exe").read_text(encoding="utf-8") == "NEW-EXE"
     assert (install_dir / "_internal" / "app.dll").read_text(encoding="utf-8") == "NEW-DLL"
+    assert not (install_dir / "_internal" / "_internal").exists()
+    assert not (updates_dir / "staging").exists()
     assert (updates_dir / "update-failed.txt").is_file()
+
+
+def test_updater_boot_time_check_and_fresh_manifest_recheck(tmp_path: Path) -> None:
+    """Ensure checks run immediately on boot (< 600s) and apply re-fetches manifest (#53)."""
+    import asyncio
+
+    store_mod, updater_mod, _ = _load_hub_modules()
+    store = store_mod.EphemeralSessionStore(data_dir=tmp_path / "data")
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+
+    zip_v9 = tmp_path / "v9.zip"
+    sha_v9 = _make_valid_bundle_zip(zip_v9, version="1.0.9")
+    zip_v10 = tmp_path / "v10.zip"
+    sha_v10 = _make_valid_bundle_zip(zip_v10, version="1.0.10")
+
+    class ShiftingTransport:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def fetch_latest_manifest(self) -> dict[str, Any]:
+            self.step += 1
+            if self.step == 1:
+                return {
+                    "available": True,
+                    "version": "1.0.9",
+                    "sha256": sha_v9,
+                    "size_bytes": zip_v9.stat().st_size,
+                }
+            return {
+                "available": True,
+                "version": "1.0.10",
+                "sha256": sha_v10,
+                "size_bytes": zip_v10.stat().st_size,
+            }
+
+        async def download_package(
+            self,
+            dest_path: Path,
+            on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+        ) -> str:
+            data = zip_v10.read_bytes()
+            dest_path.write_bytes(data)
+            return sha_v10
+
+    menu_refreshes: list[bool] = []
+    spawned: list[dict[str, Any]] = []
+    mgr = updater_mod.UpdateManager(
+        store=store,
+        transport=ShiftingTransport(),
+        current_version="1.0.8",
+        is_frozen=True,
+        install_dir=install_dir,
+        spawn_swapper=lambda **kw: spawned.append(kw),
+    )
+    mgr.set_menu_refresh_callback(lambda: menu_refreshes.append(True))
+
+    # Even with min_interval_seconds=600, first check MUST run (no boot-time skip)
+    st = asyncio.run(mgr.check_for_updates(force=False, min_interval_seconds=600))
+    assert st["state"] == "available"
+    assert st["latest_version"] == "1.0.9"
+    assert len(menu_refreshes) >= 1
+
+    # apply_update re-fetches latest manifest (v1.0.10) instead of failing against cached v1.0.9 sha
+    res = asyncio.run(mgr.apply_update())
+    assert res["state"] == "applying"
+    assert res["latest_version"] == "1.0.10"
+    assert spawned[0]["to_version"] == "1.0.10"
+
+
+def test_worker_config_blank_env_and_stripped_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_mod, _ = _load_worker_modules()
+    monkeypatch.setenv("WORKER_PORT", "")
+    monkeypatch.setenv("OLLAMA_TIMEOUT_SECONDS", "   ")
+    monkeypatch.setenv("WORKER_LOG_RETENTION_DAYS", "")
+    monkeypatch.setenv("WORKER_SLOW_PAGE_MS", "")
+    monkeypatch.setenv("INFERENCE_AUTH_TOKEN", "  trimmed-secret  ")
+    cfg = cfg_mod.WorkerSettings.from_env()
+    assert cfg.worker_port == 47822
+    assert cfg.ollama_timeout_seconds == 120.0
+    assert cfg.page_log_retention_days == 30
+    assert cfg.slow_page_ms == 10000
+    assert cfg.auth_token == "trimmed-secret"

@@ -106,7 +106,7 @@ Write-Log "Starting swap: from=$FromVersion to=$ToVersion waitPid=$WaitPid"
 Write-Log "Paths: install=$InstallDir staging=$StagingDir"
 
 if ($WaitPid -gt 0) {
-    $deadline = (Get-Date).AddSeconds(15)
+    $deadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $deadline) {
         $proc = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
         if (-not $proc) { break }
@@ -114,10 +114,13 @@ if ($WaitPid -gt 0) {
     }
     $stillRunning = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
     if ($stillRunning) {
-        Write-Log "Old process $WaitPid did not exit within 15s; continuing cautiously."
-    } else {
-        Write-Log "Old process $WaitPid exited cleanly."
+        $msg = "Update aborted because old process $WaitPid did not exit within 25 seconds."
+        Write-Log "ERROR: $msg"
+        $FailMarker = Join-Path $UpdatesDir "update-failed.txt"
+        Write-Utf8File -Path $FailMarker -Text $msg
+        exit 1
     }
+    Write-Log "Old process $WaitPid exited cleanly."
     Start-Sleep -Milliseconds 300
 }
 
@@ -125,6 +128,7 @@ $BackupDir = Join-Path $InstallDir "_update_backup"
 $MovedItems = New-Object System.Collections.Generic.List[string]
 $ExtBackedUp = $false
 $SwapSucceeded = $false
+$RollbackClean = $false
 
 try {
     if (Test-Path $BackupDir) {
@@ -148,7 +152,12 @@ try {
     $ExtStaged = Join-Path $StagingDir "browser-extension"
     if ((Test-Path $ExtDir) -and (Test-Path $ExtStaged)) {
         Write-Log "Backing up browser-extension"
-        Invoke-WithRetry { Copy-Item -Path $ExtDir -Destination $ExtBak -Recurse -Force }
+        Invoke-WithRetry {
+            if (Test-Path $ExtBak) {
+                Remove-Item -Path $ExtBak -Recurse -Force
+            }
+            Copy-Item -Path $ExtDir -Destination $ExtBak -Recurse -Force
+        }
         $ExtBackedUp = $true
     }
 
@@ -157,7 +166,12 @@ try {
         $dstNew = Join-Path $InstallDir $item
         if (Test-Path $srcNew) {
             Write-Log "Installing $item"
-            Invoke-WithRetry { Copy-Item -Path $srcNew -Destination $dstNew -Recurse -Force }
+            Invoke-WithRetry {
+                if (Test-Path $dstNew) {
+                    Remove-Item -Path $dstNew -Recurse -Force
+                }
+                Copy-Item -Path $srcNew -Destination $dstNew -Recurse -Force
+            }
         }
     }
 
@@ -194,6 +208,7 @@ try {
 } catch {
     $errMsg = $_.Exception.Message
     Write-Log "ERROR during swap: $errMsg -- initiating rollback"
+    $RollbackClean = $true
 
     foreach ($item in $MovedItems) {
         $dst = Join-Path $InstallDir $item
@@ -206,6 +221,7 @@ try {
                 Invoke-WithRetry { Move-Item -Path $bak -Destination $dst -Force }
                 Write-Log "Restored $item"
             } catch {
+                $RollbackClean = $false
                 Write-Log "Rollback warning for ${item}: $($_.Exception.Message)"
             }
         }
@@ -216,11 +232,24 @@ try {
         $ExtBak = Join-Path $BackupDir "browser-extension"
         try {
             New-Item -ItemType Directory -Force $ExtDir | Out-Null
+            # Prune newly added assets from failed update before restoring backup
+            $CurAssets = Join-Path $ExtDir "sidepanel\assets"
+            $BakAssets = Join-Path $ExtBak "sidepanel\assets"
+            if ((Test-Path $CurAssets) -and (Test-Path $BakAssets)) {
+                $bakNames = @{}
+                Get-ChildItem -Path $BakAssets -File | ForEach-Object { $bakNames[$_.Name] = $true }
+                Get-ChildItem -Path $CurAssets -File | ForEach-Object {
+                    if (-not $bakNames.ContainsKey($_.Name)) {
+                        Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
             Invoke-WithRetry {
                 Copy-Item -Path (Join-Path $ExtBak "*") -Destination $ExtDir -Recurse -Force
             }
             Write-Log "Restored browser-extension"
         } catch {
+            $RollbackClean = $false
             Write-Log "Rollback warning for browser-extension: $($_.Exception.Message)"
         }
     }
@@ -228,13 +257,21 @@ try {
     $FailMarker = Join-Path $UpdatesDir "update-failed.txt"
     $failText = "Update to v$ToVersion failed and was rolled back: $errMsg"
     Write-Utf8File -Path $FailMarker -Text $failText
+} finally {
+    if ($SwapSucceeded -or $RollbackClean) {
+        Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $StagingRoot = Join-Path $UpdatesDir "staging"
+    if (Test-Path $StagingRoot) {
+        Remove-Item -Path $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif (Test-Path $StagingDir) {
+        Remove-Item -Path $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $PartFile = Join-Path $UpdatesDir "download.zip.part"
+    Remove-Item -Path $PartFile -Force -ErrorAction SilentlyContinue
 }
 
 if ($SwapSucceeded) {
-    Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
-    $PartFile = Join-Path $UpdatesDir "download.zip.part"
-    Remove-Item -Path $PartFile -Force -ErrorAction SilentlyContinue
     $OkMarker = Join-Path $UpdatesDir "just-updated.json"
     $payload = (@{ from = $FromVersion; to = $ToVersion } | ConvertTo-Json -Compress)
     Write-Utf8File -Path $OkMarker -Text $payload
@@ -506,8 +543,12 @@ class UpdateManager:
             supported=self._is_frozen,
         )
         self._apply_lock = asyncio.Lock()
-        self._last_check_monotonic = 0.0
+        self._last_check_monotonic: float | None = None
+        self._on_menu_refresh: Callable[[], None] | None = None
         self._load_startup_markers()
+
+    def set_menu_refresh_callback(self, callback: Callable[[], None] | None) -> None:
+        self._on_menu_refresh = callback
 
     def _load_startup_markers(self) -> None:
         """Read and remove one-shot post-update or rollback failure markers."""
@@ -533,6 +574,11 @@ class UpdateManager:
 
     async def _emit(self) -> dict[str, Any]:
         snap = self.status.to_dict()
+        if self._on_menu_refresh is not None:
+            try:
+                self._on_menu_refresh()
+            except Exception:
+                pass
         if self._on_status_changed is not None:
             await self._on_status_changed(snap)
         return snap
@@ -554,33 +600,46 @@ class UpdateManager:
         min_interval_seconds: float = 0.0,
     ) -> dict[str, Any]:
         """Query the 4080 LAN server for a newer published OptiPlex bundle."""
-        if self.status.state in {"downloading", "verifying", "applying"}:
+        busy_states = {"downloading", "verifying", "applying"}
+        if self._apply_lock.locked() or self.status.state in busy_states:
             return self.status.to_dict()
         now = time.monotonic()
-        elapsed = now - self._last_check_monotonic
-        if not force and min_interval_seconds > 0 and elapsed < min_interval_seconds:
+        if (
+            not force
+            and min_interval_seconds > 0
+            and self._last_check_monotonic is not None
+            and (now - self._last_check_monotonic) < min_interval_seconds
+        ):
             return self.status.to_dict()
 
-        self._last_check_monotonic = now
-        prev_state = self.status.state
-        self.status.state = "checking"
-        self.status.error = ""
-        if force:
-            await self._emit()
-
-        try:
-            manifest = await self._transport.fetch_latest_manifest()
-        except Exception as exc:
-            self.status.last_checked_at = datetime.now(UTC).isoformat()
+        async with self._apply_lock:
+            if self.status.state in busy_states:
+                return self.status.to_dict()
+            self._last_check_monotonic = now
+            prev_state = self.status.state
+            self.status.state = "checking"
+            self.status.error = ""
             if force:
-                self.status.state = "error"
-                self.status.error = f"Could not check 4080 server for updates: {exc}"
-                return await self._emit()
-            # Background checks stay silent when the 4080 server is offline/unreachable
-            self.status.state = prev_state if prev_state in {"available", "up_to_date"} else "idle"
-            return self.status.to_dict()
+                await self._emit()
 
-        self.status.last_checked_at = datetime.now(UTC).isoformat()
+            try:
+                manifest = await self._transport.fetch_latest_manifest()
+            except Exception as exc:
+                self.status.last_checked_at = datetime.now(UTC).isoformat()
+                if force:
+                    self.status.state = "error"
+                    self.status.error = f"Could not check 4080 server for updates: {exc}"
+                    return await self._emit()
+                # Background checks stay silent when the 4080 server is offline/unreachable
+                keep = prev_state in {"available", "up_to_date"}
+                self.status.state = prev_state if keep else "idle"
+                return self.status.to_dict()
+
+            self.status.last_checked_at = datetime.now(UTC).isoformat()
+            self._apply_manifest_to_status(manifest, force=force)
+            return await self._emit()
+
+    def _apply_manifest_to_status(self, manifest: dict[str, Any], *, force: bool) -> None:
         if not manifest.get("available"):
             self.status.state = "up_to_date" if force else "idle"
             self.status.latest_version = ""
@@ -589,7 +648,7 @@ class UpdateManager:
             self.status.sha256 = ""
             self.status.built_at = ""
             self.status.message = "You are up to date." if force else ""
-            return await self._emit()
+            return
 
         remote_version = normalize_version(str(manifest.get("version", "")))
         if is_newer_version(remote_version, self.status.current_version):
@@ -610,24 +669,15 @@ class UpdateManager:
             self.status.built_at = ""
             self.status.message = f"Up to date (v{self.status.current_version})." if force else ""
 
-        return await self._emit()
-
     async def apply_update(self) -> dict[str, Any]:
         """Download, verify SHA-256, stage, and launch the detached in-place swapper."""
-        busy_states = {"downloading", "verifying", "applying"}
+        busy_states = {"checking", "downloading", "verifying", "applying"}
         if self._apply_lock.locked() or self.status.state in busy_states:
-            raise RuntimeError("An update is already in progress")
+            raise RuntimeError("An update check or install is already in progress")
         if self._has_active_extractions():
             raise RuntimeError("Wait for active document extractions to finish before updating")
         if not self._is_frozen:
             raise ValueError("Self-update is only supported in the packaged JeffAutomation.exe app")
-        if not is_newer_version(self.status.latest_version, self.status.current_version):
-            raise ValueError("No newer update is currently available")
-
-        expected_sha = self.status.sha256.strip().lower()
-        target_version = self.status.latest_version
-        if not expected_sha or len(expected_sha) != 64:
-            raise ValueError("Update manifest is missing a valid SHA-256 checksum")
 
         try:
             verify_install_dir_writable(self._install_dir)
@@ -637,6 +687,20 @@ class UpdateManager:
             ) from exc
 
         async with self._apply_lock:
+            # Re-fetch manifest right before downloading to avoid stale cached SHA-256 TOCTOU
+            fresh_manifest = await self._transport.fetch_latest_manifest()
+            self.status.last_checked_at = datetime.now(UTC).isoformat()
+            self._apply_manifest_to_status(fresh_manifest, force=True)
+
+            if not is_newer_version(self.status.latest_version, self.status.current_version):
+                await self._emit()
+                raise ValueError("No newer update is currently available")
+
+            expected_sha = self.status.sha256.strip().lower()
+            target_version = self.status.latest_version
+            if not expected_sha or len(expected_sha) != 64:
+                raise ValueError("Update manifest is missing a valid SHA-256 checksum")
+
             self.updates_dir.mkdir(parents=True, exist_ok=True)
             part_path = self.updates_dir / "download.zip.part"
             staging_dir = self.updates_dir / "staging" / target_version
