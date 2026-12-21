@@ -228,3 +228,77 @@ def test_exit_for_update_preserves_session_without_purging() -> None:
     assert tray.stopped is True
     assert win.destroyed is True
     assert shutdowns == [True]
+
+
+def test_desktop_main_defers_heavy_imports_until_runtime() -> None:
+    """Ensure importing desktop-app/app/main.py never eagerly loads heavy packages (#73)."""
+    import subprocess
+
+    script = (
+        "import importlib.util, sys; "
+        f"sys.path.insert(0, {str(DESKTOP_DIR)!r}); "
+        "spec = importlib.util.spec_from_file_location('m', "
+        f"{str(DESKTOP_DIR / 'app' / 'main.py')!r}); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "spec.loader.exec_module(mod); "
+        "heavy = [p for p in ('httpx', 'pystray', 'uvicorn', 'webview', 'PIL', 'numpy') "
+        "if p in sys.modules]; "
+        "assert not heavy, f'Eagerly imported: {heavy}'"
+    )
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_splash_modal_lifecycle_and_duplicate_instance_routing(monkeypatch: Any) -> None:
+    """Verify splash status/close idempotency and duplicate-launch splash-first routing (#73)."""
+    desktop_str = str(DESKTOP_DIR)
+    added = False
+    if desktop_str not in sys.path:
+        sys.path.insert(0, desktop_str)
+        added = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "jeff_desktop_main_splash_check",
+            DESKTOP_DIR / "app" / "main.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Duplicate launch surfaces existing splash WITHOUT touching HTTP
+        http_calls: list[str] = []
+        monkeypatch.setattr(mod, "notify_existing_splash", lambda: True)
+        monkeypatch.setattr(
+            mod,
+            "_local_http_request",
+            lambda url, method="GET", timeout=0.8: (http_calls.append(url), 200)[1],
+        )
+        assert mod.signal_existing_instance_to_focus() is True
+        assert http_calls == []
+
+        # When no splash is open, allow foreground and POST /api/window/focus
+        fg_calls: list[bool] = []
+        monkeypatch.setattr(mod, "notify_existing_splash", lambda: False)
+        monkeypatch.setattr(
+            mod, "allow_set_foreground_window", lambda: (fg_calls.append(True), True)[1]
+        )
+        assert mod.signal_existing_instance_to_focus() is True
+        assert fg_calls == [True]
+        assert http_calls == [f"{mod.HUB_URL}/api/window/focus"]
+
+        # Real splash modal opens, updates status, responds to duplicate notify, closes cleanly
+        splash = mod.StartupSplashModal(
+            initial_status="Starting up…",
+            class_name="JeffAutomationSplashUnitTest",
+        )
+        assert splash.start() is (sys.platform == "win32")
+        splash.set_status("Starting Local Hub…")
+        assert splash.status == "Starting Local Hub…"
+        if sys.platform == "win32":
+            splash_mod = sys.modules["app.splash"]
+            assert splash_mod.notify_existing_splash("JeffAutomationSplashUnitTest") is True
+        splash.close()
+        splash.close()  # idempotent
+    finally:
+        if added:
+            sys.path.remove(desktop_str)
