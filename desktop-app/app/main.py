@@ -8,23 +8,47 @@ import os
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
-import httpx
-import pystray
-import uvicorn
-import webview
-
 try:
-    from .tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
+    from .splash import (
+        StartupSplashModal,
+        allow_set_foreground_window,
+        notify_existing_splash,
+    )
 except ImportError:
-    from app.tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
+    from app.splash import (
+        StartupSplashModal,
+        allow_set_foreground_window,
+        notify_existing_splash,
+    )
 
 SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
 HUB_HOST = "127.0.0.1"
 HUB_PORT = 47821
 HUB_URL = f"http://{HUB_HOST}:{HUB_PORT}"
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose tray symbols without triggering heavy PIL imports on module load (#73)."""
+    if name in {"DesktopLifecycleController", "DesktopWindowJsApi", "build_tray_icon_image"}:
+        try:
+            from . import tray as tray_mod
+        except ImportError:
+            from app import tray as tray_mod
+        return getattr(tray_mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _import_tray_symbols() -> tuple[Any, Any, Any]:
+    try:
+        from .tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
+    except ImportError:
+        from app.tray import DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
+    return DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
 
 
 def unblock_windows_zone_identifiers(root_dir: Path | None = None) -> int:
@@ -117,140 +141,180 @@ def _show_native_error(title: str, message: str) -> None:
             pass
 
 
-def signal_existing_instance_to_focus() -> bool:
-    """Ask the running tray instance on 127.0.0.1:47821 to restore its Desktop Companion window."""
+def _local_http_request(url: str, method: str = "GET", timeout: float = 0.8) -> int:
+    """Loopback HTTP helper using stdlib urllib (bypasses system proxy, zero httpx import)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+    with opener.open(req, timeout=timeout) as resp:
+        return int(resp.getcode())
+
+
+def signal_existing_instance_to_focus(timeout: float = 0.8) -> bool:
+    """Surface an in-flight splash modal or ask the running tray instance to restore its window."""
+    if notify_existing_splash():
+        return True
+    allow_set_foreground_window()
     try:
-        with httpx.Client(trust_env=False, timeout=2.0) as client:
-            resp = client.post(f"{HUB_URL}/api/window/focus")
-            return resp.status_code == 200
-    except httpx.HTTPError:
+        code = _local_http_request(
+            f"{HUB_URL}/api/window/focus", method="POST", timeout=timeout
+        )
+        return code == 200
+    except (urllib.error.URLError, TimeoutError, OSError):
         return False
 
 
 def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout_seconds
-    with httpx.Client(trust_env=False, timeout=0.5) as client:
-        while time.monotonic() < deadline:
-            try:
-                resp = client.get(f"{HUB_URL}/api/health")
-                if resp.status_code == 200:
-                    return True
-            except httpx.HTTPError:
-                pass
-            time.sleep(0.15)
+    while time.monotonic() < deadline:
+        try:
+            if _local_http_request(f"{HUB_URL}/api/health", method="GET", timeout=0.5) == 200:
+                return True
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.15)
     return False
 
 
 def main() -> int:
-    unblock_windows_zone_identifiers()
+    # 1. Check single-instance lock FIRST before any heavy imports or disk walks (#73)
     is_primary, _mutex_handle = acquire_single_instance_lock()
     if not is_primary:
         signal_existing_instance_to_focus()
         return 0
 
-    create_hub_app = _load_local_hub_factory()
-    hub_app = create_hub_app()
-    store = hub_app.state.store
-
-    uvicorn_cfg = uvicorn.Config(
-        hub_app,
-        host=HUB_HOST,
-        port=HUB_PORT,
-        log_level="warning",
-        access_log=False,
-        log_config=None,
-    )
-    server = uvicorn.Server(uvicorn_cfg)
-
-    def _shutdown_server() -> None:
-        server.should_exit = True
-
-    controller = DesktopLifecycleController(
-        purge_callback=store.purge_all_session,
-        shutdown_server_callback=_shutdown_server,
-        stop_jobs_callback=getattr(hub_app.state, "cancel_active_jobs", None),
-    )
-    hub_app.state.on_focus_window = controller.show_window
-    hub_app.state.window_controller = controller
-    hub_app.state.on_update_exit = controller.exit_for_update
-    updater = hub_app.state.updater
-
-    server_thread = threading.Thread(target=server.run, daemon=True)
-    server_thread.start()
-    if not wait_for_hub_ready():
-        _show_native_error(
-            "JeffAutomation Startup Error",
-            f"Local Hub failed to start on {HUB_URL}. "
-            f"Check if another process is using port {HUB_PORT}.",
-        )
-        return 1
-
-    def _tray_check_updates(_icon: Any, _item: Any) -> None:
-        def _worker() -> None:
-            try:
-                with httpx.Client(trust_env=False, timeout=5.0) as client:
-                    client.post(f"{HUB_URL}/api/updates/check")
-            except httpx.HTTPError:
-                pass
-            controller.show_window()
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _tray_update_label(_item: Any) -> str:
-        st = updater.status
-        if st.state == "available" and st.latest_version:
-            return f"Update Available (v{st.latest_version})..."
-        return "Check for Updates"
-
-    tray_menu = pystray.Menu(
-        pystray.MenuItem(
-            "Open JeffAutomation", lambda _icon, _item: controller.show_window(), default=True
-        ),
-        pystray.MenuItem(_tray_update_label, _tray_check_updates),
-        pystray.MenuItem(
-            "End Shift & Quit (Wipe Local Files)",
-            lambda _icon, _item: controller.end_shift_and_quit(),
-        ),
-    )
-    tray_icon = pystray.Icon(
-        "JeffAutomation",
-        build_tray_icon_image(),
-        "JeffAutomation (127.0.0.1:47821)",
-        tray_menu,
-    )
-    controller.attach_tray(tray_icon)
-    updater.set_menu_refresh_callback(tray_icon.update_menu)
-    tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
-    tray_thread.start()
-
-    js_api = DesktopWindowJsApi(controller)
-    window = webview.create_window(
-        "JeffAutomation",
-        url=f"{HUB_URL}/?mode=desktop",
-        width=1360,
-        height=860,
-        min_size=(960, 620),
-        frameless=True,
-        easy_drag=False,
-        shadow=True,
-        background_color="#f1f5f9",
-        js_api=js_api,
-    )
-    controller.attach_window(window)
-    window.events.closing += controller.handle_window_closing
-    window.events.shown += controller.configure_native_window
-    window.events.maximized += controller.handle_window_maximized
-    window.events.restored += controller.handle_window_restored
-
-    webview.start(gui="edgechromium")
-    server.should_exit = True
+    # 2. Show zero-dependency native Win32 splash modal immediately
+    splash = StartupSplashModal(initial_status="Starting up…")
+    splash.start()
     try:
-        tray_icon.stop()
-    except Exception:
-        pass
-    tray_thread.join(timeout=2.0)
-    server_thread.join(timeout=3.0)
-    return 0
+        splash.set_status("Preparing runtime…")
+        unblock_windows_zone_identifiers()
+
+        # Defer all heavy imports until the splash modal is visible on screen
+        import pystray
+        import uvicorn
+        import webview
+
+        desktop_ctrl_cls, js_api_cls, build_tray_icon_image = _import_tray_symbols()
+
+        splash.set_status("Starting Local Hub…")
+        create_hub_app = _load_local_hub_factory()
+        hub_app = create_hub_app()
+        store = hub_app.state.store
+
+        uvicorn_cfg = uvicorn.Config(
+            hub_app,
+            host=HUB_HOST,
+            port=HUB_PORT,
+            log_level="warning",
+            access_log=False,
+            log_config=None,
+        )
+        server = uvicorn.Server(uvicorn_cfg)
+
+        def _shutdown_server() -> None:
+            server.should_exit = True
+
+        controller = desktop_ctrl_cls(
+            purge_callback=store.purge_all_session,
+            shutdown_server_callback=_shutdown_server,
+            stop_jobs_callback=getattr(hub_app.state, "cancel_active_jobs", None),
+        )
+        hub_app.state.on_focus_window = controller.show_window
+        hub_app.state.window_controller = controller
+        hub_app.state.on_update_exit = controller.exit_for_update
+        updater = hub_app.state.updater
+
+        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread.start()
+        if not wait_for_hub_ready():
+            splash.close()
+            _show_native_error(
+                "JeffAutomation Startup Error",
+                f"Local Hub failed to start on {HUB_URL}. "
+                f"Check if another process is using port {HUB_PORT}.",
+            )
+            return 1
+
+        splash.set_status("Initializing System Tray…")
+
+        def _tray_check_updates(_icon: Any, _item: Any) -> None:
+            def _worker() -> None:
+                try:
+                    _local_http_request(f"{HUB_URL}/api/updates/check", method="POST", timeout=5.0)
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    pass
+                controller.show_window()
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _tray_update_label(_item: Any) -> str:
+            st = updater.status
+            if st.state == "available" and st.latest_version:
+                return f"Update Available (v{st.latest_version})..."
+            return "Check for Updates"
+
+        tray_menu = pystray.Menu(
+            pystray.MenuItem(
+                "Open JeffAutomation", lambda _icon, _item: controller.show_window(), default=True
+            ),
+            pystray.MenuItem(_tray_update_label, _tray_check_updates),
+            pystray.MenuItem(
+                "End Shift & Quit (Wipe Local Files)",
+                lambda _icon, _item: controller.end_shift_and_quit(),
+            ),
+        )
+        tray_icon = pystray.Icon(
+            "JeffAutomation",
+            build_tray_icon_image(),
+            "JeffAutomation (127.0.0.1:47821)",
+            tray_menu,
+        )
+        controller.attach_tray(tray_icon)
+        updater.set_menu_refresh_callback(tray_icon.update_menu)
+        tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
+        tray_thread.start()
+
+        splash.set_status("Loading Desktop UI…")
+        js_api = js_api_cls(controller)
+        window = webview.create_window(
+            "JeffAutomation",
+            url=f"{HUB_URL}/?mode=desktop",
+            width=1360,
+            height=860,
+            min_size=(960, 620),
+            frameless=True,
+            easy_drag=False,
+            shadow=True,
+            background_color="#f1f5f9",
+            js_api=js_api,
+        )
+        controller.attach_window(window)
+
+        def _on_window_shown() -> None:
+            controller.configure_native_window()
+            splash.set_status("Almost ready…")
+
+        def _on_window_loaded() -> None:
+            splash.close()
+
+        window.events.closing += controller.handle_window_closing
+        window.events.shown += _on_window_shown
+        window.events.loaded += _on_window_loaded
+        window.events.maximized += controller.handle_window_maximized
+        window.events.restored += controller.handle_window_restored
+
+        webview.start(gui="edgechromium")
+        splash.close()
+        server.should_exit = True
+        try:
+            tray_icon.stop()
+        except Exception:
+            pass
+        tray_thread.join(timeout=2.0)
+        server_thread.join(timeout=3.0)
+        return 0
+    finally:
+        splash.close()
 
 
 if __name__ == "__main__":
