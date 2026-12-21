@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for standalone portable JeffAutomation.exe (Issue #17)."""
+"""PyInstaller spec for standalone portable JeffAutomation.exe (Issue #17, #74)."""
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = Path(SPECPATH).resolve()
 
@@ -21,6 +21,7 @@ datas += collect_data_files("webview")
 datas += collect_data_files("certifi")
 
 hiddenimports = [
+    "app.splash",
     "app.tray",
     "shared",
     "shared.schemas",
@@ -61,12 +62,59 @@ hiddenimports = [
     "numpy",
     "pystray",
     "pystray._win32",
+    # Explicit Windows-only webview modules (avoids webview.__pyinstaller pulling
+    # PyInstaller -> setuptools/pkg_resources startup hooks) (#74)
     "webview",
+    "webview._version",
+    "webview.dom",
+    "webview.dom.classlist",
+    "webview.dom.dom",
+    "webview.dom.element",
+    "webview.dom.event",
+    "webview.dom.propsdict",
+    "webview.errors",
+    "webview.event",
+    "webview.guilib",
+    "webview.http",
+    "webview.localization",
+    "webview.menu",
+    "webview.models",
+    "webview.platforms",
     "webview.platforms.edgechromium",
+    "webview.platforms.win32",
+    "webview.platforms.winforms",
+    "webview.screen",
+    "webview.state",
+    "webview.util",
+    "webview.window",
     "clr",
     "pythonnet",
 ]
-hiddenimports += collect_submodules("webview")
+
+excludes = [
+    "tkinter",
+    "matplotlib",
+    "scipy",
+    "cv2",
+    # Packaging/dev bloat that triggers heavy startup runtime hooks (#74)
+    "PyInstaller",
+    "setuptools",
+    "pkg_resources",
+    "distutils",
+    "pygments",
+    "unittest",
+    "pydoc_data",
+    "watchfiles",
+    "yaml",
+    # Unused cross-platform webview backends
+    "webview.__pyinstaller",
+    "webview.platforms.android",
+    "webview.platforms.cef",
+    "webview.platforms.cocoa",
+    "webview.platforms.gtk",
+    "webview.platforms.mshtml",
+    "webview.platforms.qt",
+]
 
 a = Analysis(
     [str(ROOT / "desktop-app" / "app" / "main.py")],
@@ -77,9 +125,38 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "scipy", "cv2"],
+    excludes=excludes,
     noarchive=False,
 )
+
+
+def _keep_toc_entry(entry) -> bool:
+    """Drop unused large model/header/codec artifacts from COLLECT (#74).
+
+    Note: pywebview's edgechromium.py unconditionally calls interop_dll_path() for
+    'win-arm64', 'win-x64', and 'win-x86' at import time, so those tiny runtime folders
+    (~262 KB total) must remain present.
+    """
+    dest = str(entry[0]).replace("\\", "/").lower()
+    src = str(entry[1]).replace("\\", "/").lower() if len(entry) > 1 else ""
+    dropped_prefixes = (
+        "pymupdf/layout/",
+        "pymupdf/mupdf-devel/",
+    )
+    if any(dest.startswith(p) for p in dropped_prefixes):
+        return False
+    dropped_names = (
+        "pywebview-android.jar",
+    )
+    if any(dest.endswith(n) for n in dropped_names):
+        return False
+    if "pil/_avif" in dest or "pil/_avif" in src:
+        return False
+    return True
+
+
+a.datas = [entry for entry in a.datas if _keep_toc_entry(entry)]
+a.binaries = [entry for entry in a.binaries if _keep_toc_entry(entry)]
 
 pyz = PYZ(a.pure)
 
