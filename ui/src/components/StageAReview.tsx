@@ -494,7 +494,13 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 </div>
                 <select
                   value={a.has_dln ? "yes" : "no"}
-                  onChange={(e) => onPatchStageA({ has_dln: e.target.value === "yes" })}
+                  onChange={(e) => {
+                    const has = e.target.value === "yes";
+                    onPatchStageA({
+                      has_dln: has,
+                      mi_dln: has && a.dln_state === "MI" ? a.applicant_dln : ""
+                    });
+                  }}
                 >
                   <option value="yes">Has DLN/PID: Yes</option>
                   <option value="no">Has DLN/PID: No</option>
@@ -509,7 +515,13 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                   placeholder="State (MI)"
                   disabled={!a.has_dln}
                   value={a.dln_state}
-                  onChange={(e) => onPatchStageA({ dln_state: e.target.value.toUpperCase() })}
+                  onChange={(e) => {
+                    const st = e.target.value.toUpperCase();
+                    onPatchStageA({
+                      dln_state: st,
+                      mi_dln: a.has_dln && st.trim() === "MI" ? a.applicant_dln : ""
+                    });
+                  }}
                 />
               </div>
               <div className="split-field-col">
@@ -522,12 +534,13 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                   placeholder="DLN / PID #"
                   disabled={!a.has_dln}
                   value={a.applicant_dln}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const dln = e.target.value.toUpperCase();
                     onPatchStageA({
-                      applicant_dln: e.target.value.toUpperCase(),
-                      ...(a.dln_state === "MI" ? { mi_dln: e.target.value.toUpperCase() } : {})
-                    })
-                  }
+                      applicant_dln: dln,
+                      mi_dln: a.has_dln && a.dln_state === "MI" ? dln : ""
+                    });
+                  }}
                 />
               </div>
             </div>

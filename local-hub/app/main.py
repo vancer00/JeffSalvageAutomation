@@ -30,7 +30,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from shared.receipts import reconcile_stage_a_receipts
 from shared.schemas import (
@@ -753,40 +753,51 @@ def create_hub_app(
 
     @app.patch("/api/cases/{case_id}", dependencies=[Depends(verify_local_token)])
     async def patch_case(case_id: str, body: CasePatchRequest) -> dict[str, Any]:
-        case = store.cases.get(case_id)
-        if case is None:
+        existing = store.cases.get(case_id)
+        if existing is None:
             raise HTTPException(status_code=404, detail="Case not found")
 
+        # Validate into an isolated deep copy so invalid patches never mutate store.cases (#56)
+        candidate = existing.model_copy(deep=True)
         if body.display_label is not None:
-            case.display_label = body.display_label
+            candidate.display_label = body.display_label
 
-        if body.stage_a is not None and case.stage == "stage_a":
-            base = case.stage_a.model_dump() if case.stage_a else {}
-            merged = _deep_merge(base, body.stage_a)
-            case.stage_a = StageAData.model_validate(merged)
+        try:
+            if body.stage_a is not None and candidate.stage == "stage_a":
+                base = candidate.stage_a.model_dump() if candidate.stage_a else {}
+                merged = _deep_merge(base, body.stage_a)
+                if "applicant_dln" in body.stage_a and "mi_dln" not in body.stage_a:
+                    merged.pop("mi_dln", None)
+                candidate.stage_a = StageAData.model_validate(merged)
 
-        if body.stage_b is not None and case.stage == "stage_b":
-            base = case.stage_b.model_dump() if case.stage_b else {}
-            merged = _deep_merge(base, body.stage_b)
-            # Keep inverted Public VIN checkbox synced when one side is patched
-            if "has_public_vin_plate" in body.stage_b and (
-                "public_vin_plate_missing_checked" not in body.stage_b
-            ):
-                merged["public_vin_plate_missing_checked"] = not bool(
-                    body.stage_b["has_public_vin_plate"]
-                )
-            elif "public_vin_plate_missing_checked" in body.stage_b and (
-                "has_public_vin_plate" not in body.stage_b
-            ):
-                merged["has_public_vin_plate"] = not bool(
-                    body.stage_b["public_vin_plate_missing_checked"]
-                )
-            case.stage_b = StageBData.model_validate(merged)
+            if body.stage_b is not None and candidate.stage == "stage_b":
+                base = candidate.stage_b.model_dump() if candidate.stage_b else {}
+                merged = _deep_merge(base, body.stage_b)
+                # Keep inverted Public VIN checkbox synced when one side is patched
+                if "has_public_vin_plate" in body.stage_b and (
+                    "public_vin_plate_missing_checked" not in body.stage_b
+                ):
+                    merged["public_vin_plate_missing_checked"] = not bool(
+                        body.stage_b["has_public_vin_plate"]
+                    )
+                elif "public_vin_plate_missing_checked" in body.stage_b and (
+                    "has_public_vin_plate" not in body.stage_b
+                ):
+                    merged["has_public_vin_plate"] = not bool(
+                        body.stage_b["public_vin_plate_missing_checked"]
+                    )
+                candidate.stage_b = StageBData.model_validate(merged)
+        except ValidationError as exc:
+            safe_errors = [
+                {"loc": list(e.get("loc", ())), "msg": str(e.get("msg", "")), "type": e.get("type")}
+                for e in exc.errors()
+            ]
+            raise HTTPException(status_code=422, detail=safe_errors) from None
 
-        recompute_case_flags(case)
+        recompute_case_flags(candidate)
         if body.status == "submitted":
-            case.status = "submitted"
-        updated = store.upsert_case(case)
+            candidate.status = "submitted"
+        updated = store.upsert_case(candidate)
         dumped = updated.model_dump(mode="json")
         recon = (
             reconcile_stage_a_receipts(updated.stage_a).model_dump(mode="json")

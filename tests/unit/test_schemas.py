@@ -164,3 +164,39 @@ def test_inspection_case_json_roundtrip() -> None:
     assert payload["B1"]["control_number"] == "540888"
     assert payload["B5"]["has_public_vin_plate"] is False
     assert payload["B7"]["officer_badge_number"] == "909"
+
+
+def test_wave3a_dln_sync_whitespace_state_and_stage_b_name_split() -> None:
+    # Whitespace-only state normalizes to MI
+    addr = AddressData(street="123 Main", state="   ")
+    assert addr.state == "MI"
+
+    # Non-MI or has_dln=False clears mi_dln even if stale mi_dln supplied
+    a_oh = StageAData(has_dln=True, dln_state="OH", applicant_dln="AB123456", mi_dln="OLDMI")
+    assert a_oh.mi_dln == ""
+    a_no = StageAData(has_dln=False, dln_state="MI", applicant_dln="S123456789012")
+    assert a_no.mi_dln == ""
+    assert a_no.to_portal_pages(OfficerProfile())["A4"]["mi_dln"] == ""
+
+    # Explicit empty mechanic_number is NOT overwritten by mechanics[0]
+    a_mech = StageAData(
+        mechanics=[MechanicCertification(printed_name="Jane", certificate_number="M-1")],
+        mechanic_number="",
+    )
+    assert a_mech.mechanic_number == ""
+
+    # Stage B splits applicant_full_name when first/last absent & normalizes part_ keys
+    sb = StageBData(
+        applicant_full_name="Jane Marie Doe",
+        dln_state="   ",
+        parts_labeling_items=[
+            PartsLabelingItem(key="part_hood", label="Hood", observed_number="H-1")
+        ],
+    )
+    assert sb.dln_state == "MI"
+    assert (sb.applicant_first_name, sb.applicant_middle_name, sb.applicant_last_name) == (
+        "Jane",
+        "Marie",
+        "Doe",
+    )
+    assert {p.key: p.observed_number for p in sb.parts_labeling_items}["hood"] == "H-1"

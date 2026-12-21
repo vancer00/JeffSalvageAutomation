@@ -238,6 +238,8 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
                 flags.append(
                     ValidationFlag(field="vin", severity="error", message=mismatch)
                 )
+        else:
+            a.vin_cross_check_match = None
         # Title State (#25) and blank Owner Phone (Rev. 08/26) intentionally stay unflagged.
 
     elif case.stage == "stage_b" and case.stage_b is not None:
@@ -259,6 +261,14 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
                         severity="error",
                         message=v.warnings[0] if v.warnings else "Public VIN check digit failed",
                         suggestions=[c.vin for c in v.repair_candidates],
+                    )
+                )
+            elif v.warnings:
+                flags.append(
+                    ValidationFlag(
+                        field="public_vin",
+                        severity="warning",
+                        message="; ".join(v.warnings),
                     )
                 )
             xc = cross_check_tr13b_vins(

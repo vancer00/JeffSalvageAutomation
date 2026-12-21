@@ -78,7 +78,7 @@ class AddressData(BaseModel):
 
     @model_validator(mode="after")
     def _normalize_state(self) -> AddressData:
-        self.state = (self.state or "MI").strip().upper()
+        self.state = (self.state or "").strip().upper() or "MI"
         return self
 
 
@@ -200,17 +200,27 @@ class StageAData(BaseModel):
 
     @model_validator(mode="after")
     def _sync_derived_fields(self) -> StageAData:
-        self.title_state = (self.title_state or "MI").strip().upper()
-        self.dln_state = (self.dln_state or "MI").strip().upper()
+        self.title_state = (self.title_state or "").strip().upper() or "MI"
+        self.dln_state = (self.dln_state or "").strip().upper() or "MI"
+        fields_set = self.model_fields_set
         if self.owner_phone:
             self.owner_phone = format_us_phone(self.owner_phone)
         if self.ownership_type == "Individual":
-            if self.owner_name and not (self.owner_first_name or self.owner_last_name):
+            if (
+                self.owner_name
+                and not (self.owner_first_name or self.owner_last_name)
+                and "owner_first_name" not in fields_set
+                and "owner_last_name" not in fields_set
+            ):
                 parts = split_person_name(self.owner_name)
                 self.owner_first_name = parts.first_name
                 self.owner_middle_name = parts.middle_name
                 self.owner_last_name = parts.last_name
-            elif (self.owner_first_name or self.owner_last_name) and not self.owner_name:
+            elif (
+                (self.owner_first_name or self.owner_last_name)
+                and not self.owner_name
+                and "owner_name" not in fields_set
+            ):
                 name_bits = (
                     self.owner_first_name,
                     self.owner_middle_name,
@@ -220,12 +230,16 @@ class StageAData(BaseModel):
         if self.mechanics:
             idx = max(0, min(self.selected_mechanic_index, len(self.mechanics) - 1))
             self.selected_mechanic_index = idx
-            if not self.mechanic_number and self.mechanics[idx].certificate_number:
+            if (
+                not self.mechanic_number
+                and "mechanic_number" not in fields_set
+                and self.mechanics[idx].certificate_number
+            ):
                 self.mechanic_number = self.mechanics[idx].certificate_number
-        if self.applicant_dln and self.dln_state == "MI" and not self.mi_dln:
-            self.mi_dln = self.applicant_dln
-        elif self.mi_dln and not self.applicant_dln:
+        # Single source of truth: applicant_dln drives mi_dln
+        if not self.applicant_dln and self.mi_dln and "applicant_dln" not in fields_set:
             self.applicant_dln = self.mi_dln
+        self.mi_dln = self.applicant_dln if (self.has_dln and self.dln_state == "MI") else ""
         if self.vin and self.mechanic_page3_vin and self.vin_cross_check_match is None:
             self.vin_cross_check_match = self.vin.strip().upper() == (
                 self.mechanic_page3_vin.strip().upper()
@@ -266,7 +280,7 @@ class StageAData(BaseModel):
                 "has_dln": self.has_dln,
                 "dln_state": self.dln_state if self.has_dln else "",
                 "applicant_dln": self.applicant_dln if self.has_dln else "",
-                "mi_dln": self.mi_dln or (self.applicant_dln if self.dln_state == "MI" else ""),
+                "mi_dln": self.applicant_dln if (self.has_dln and self.dln_state == "MI") else "",
             },
         }
 
@@ -330,7 +344,7 @@ class StageBData(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_invariants(self) -> StageBData:
-        self.dln_state = (self.dln_state or "MI").strip().upper()
+        self.dln_state = (self.dln_state or "").strip().upper() or "MI"
         fields_set = self.model_fields_set
         missing_set = "public_vin_plate_missing_checked" in fields_set
         has_set = "has_public_vin_plate" in fields_set
@@ -346,8 +360,24 @@ class StageBData(BaseModel):
                     "has_public_vin_plate must equal (not public_vin_plate_missing_checked)"
                 )
 
+        if (
+            self.applicant_full_name
+            and not (self.applicant_first_name or self.applicant_last_name)
+            and "applicant_first_name" not in fields_set
+            and "applicant_last_name" not in fields_set
+        ):
+            parts = split_person_name(self.applicant_full_name)
+            self.applicant_first_name = parts.first_name
+            self.applicant_middle_name = parts.middle_name
+            self.applicant_last_name = parts.last_name
+
         # Guarantee all 14 canonical parts labeling rows exist in exact form order
-        existing_by_key = {item.key: item.observed_number for item in self.parts_labeling_items}
+        existing_by_key: dict[str, str] = {}
+        for item in self.parts_labeling_items:
+            norm_k = item.key.strip().lower().replace(" ", "_")
+            if norm_k.startswith("part_"):
+                norm_k = norm_k[5:]
+            existing_by_key[norm_k] = item.observed_number
         self.parts_labeling_items = [
             PartsLabelingItem(key=k, label=lbl, observed_number=existing_by_key.get(k, ""))
             for k, lbl in FEDERAL_THEFT_PARTS

@@ -526,3 +526,56 @@ def test_ingestion_coerces_malformed_worker_payloads_safely(tmp_path: Path) -> N
         assert len(sb["parts_labeling_items"]) == 14
         by_key = {p["key"]: p for p in sb["parts_labeling_items"]}
         assert by_key["hood"]["observed_number"] == "12345"
+
+
+def test_patch_validation_error_returns_422_without_mutating_case(tmp_path: Path) -> None:
+    """Invalid PATCH returns 422 without mutating case; Stage B flags short VIN (#56)."""
+    _, _, main_mod = _load_hub_modules()
+
+    class ShortVinWorker:
+        async def check_health(self) -> bool:
+            return True
+
+        async def extract_page(
+            self, _img_bytes: bytes, kind_hint: DocumentKind | None = None
+        ) -> dict[str, Any]:
+            return {
+                "kind": "TR-13B",
+                "fields": {
+                    "control_number": "540123",
+                    "public_vin": "SHORT123",
+                    "public_vin_plate_missing_checked": False,
+                },
+            }
+
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "patch_422",
+        worker_client=ShortVinWorker(),
+        render_dpi=72,
+    )
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/cases/upload",
+            files=[("files", ("tr13b.pdf", _make_pdf_bytes("B"), "application/pdf"))],
+        )
+        assert up.status_code == 200
+        cid = up.json()["case_id"]
+        # Invalid-length public VIN should emit a warning flag on Stage B
+        assert any(
+            f["field"] == "public_vin" and f["severity"] == "warning" for f in up.json()["flags"]
+        )
+
+        # Contradictory public VIN plate flags -> HTTP 422, display_label unchanged
+        bad = client.patch(
+            f"/api/cases/{cid}",
+            json={
+                "display_label": "SHOULD NOT STICK",
+                "stage_b": {
+                    "public_vin_plate_missing_checked": True,
+                    "has_public_vin_plate": True,
+                },
+            },
+        )
+        assert bad.status_code == 422
+        state = client.get("/api/state").json()
+        assert state["cases"][0]["display_label"] != "SHOULD NOT STICK"

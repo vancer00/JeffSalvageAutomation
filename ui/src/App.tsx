@@ -151,7 +151,64 @@ export const App: React.FC = () => {
   const [forceMappingMode, setForceMappingMode] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
   const [errorBanner, setErrorBanner] = useState<string>("");
+  const [hubDisconnected, setHubDisconnected] = useState<boolean>(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
+
+  const pendingPatchesRef = useRef<
+    Record<
+      string,
+      {
+        stageKey: "stage_a" | "stage_b";
+        patch: Record<string, unknown>;
+        timer: number | null;
+      }
+    >
+  >({});
+  const inFlightPatchesRef = useRef<Set<string>>(new Set());
+
+  const cancelPendingPatch = (caseId?: string) => {
+    if (caseId) {
+      const entry = pendingPatchesRef.current[caseId];
+      if (entry?.timer !== null && entry?.timer !== undefined) {
+        window.clearTimeout(entry.timer);
+      }
+      delete pendingPatchesRef.current[caseId];
+      return;
+    }
+    for (const entry of Object.values(pendingPatchesRef.current)) {
+      if (entry.timer !== null) window.clearTimeout(entry.timer);
+    }
+    pendingPatchesRef.current = {};
+  };
+
+  const flushCasePatch = async (caseId: string) => {
+    const entry = pendingPatchesRef.current[caseId];
+    if (!entry) return;
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (inFlightPatchesRef.current.has(caseId)) {
+      // Reschedule slightly so queued edits flush strictly in order
+      entry.timer = window.setTimeout(() => {
+        void flushCasePatch(caseId);
+      }, 120);
+      return;
+    }
+    const { stageKey, patch } = entry;
+    delete pendingPatchesRef.current[caseId];
+    inFlightPatchesRef.current.add(caseId);
+    try {
+      await patchCase(caseId, { [stageKey]: patch });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to save edit");
+    } finally {
+      inFlightPatchesRef.current.delete(caseId);
+      if (pendingPatchesRef.current[caseId]) {
+        void flushCasePatch(caseId);
+      }
+    }
+  };
 
   const showToast = (msg: string) => {
     setCompletionToast(msg);
@@ -193,8 +250,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void fetchHubState()
-      .then(applySnapshot)
-      .catch(() => setErrorBanner("Waiting for JeffAutomation Local Hub (127.0.0.1:47821)..."));
+      .then((snap) => {
+        setHubDisconnected(false);
+        applySnapshot(snap);
+      })
+      .catch(() => setHubDisconnected(true));
 
     if (mode === "desktop") {
       void fetchWindowState()
@@ -204,7 +264,7 @@ export const App: React.FC = () => {
 
     const disconnect = connectHubWebSocket(
       (event) => {
-        setErrorBanner("");
+        setHubDisconnected(false);
         const p = event.payload;
         if (event.type === "state_snapshot") {
           applySnapshot(p as unknown as HubStateSnapshot);
@@ -228,7 +288,25 @@ export const App: React.FC = () => {
           setExtractionProgress({ active: isActive, step, progress });
         } else if (event.type === "case_updated" && p.case) {
           const updated = p.case as InspectionCase;
-          setCases((prev) => prev.map((c) => (c.case_id === updated.case_id ? updated : c)));
+          const hasLocalEdits =
+            Boolean(pendingPatchesRef.current[updated.case_id]) ||
+            inFlightPatchesRef.current.has(updated.case_id);
+          setCases((prev) =>
+            prev.map((c) => {
+              if (c.case_id !== updated.case_id) return c;
+              if (hasLocalEdits) {
+                // Keep user's in-progress draft fields so typing never jumps the cursor (#56)
+                return {
+                  ...c,
+                  flags: updated.flags,
+                  status: updated.status,
+                  crops: updated.crops,
+                  updated_at: updated.updated_at
+                };
+              }
+              return updated;
+            })
+          );
           if (p.reconciliation) {
             setReconciliations((prev) => ({
               ...prev,
@@ -251,6 +329,7 @@ export const App: React.FC = () => {
         } else if (event.type === "mappings_updated" && p.portal_mappings) {
           setPortalMappings(p.portal_mappings as PortalMappings);
         } else if (event.type === "session_purged") {
+          cancelPendingPatch();
           setCases([]);
           setUnassignedReceipts([]);
           setReconciliations({});
@@ -262,12 +341,14 @@ export const App: React.FC = () => {
       },
       (connected) => {
         setWsConnected(connected);
-        if (connected) setErrorBanner("");
+        if (connected) setHubDisconnected(false);
+        else setHubDisconnected(true);
       }
     );
 
     return () => {
       disconnect();
+      cancelPendingPatch();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
   }, [mode]);
@@ -314,11 +395,12 @@ export const App: React.FC = () => {
     }
   };
 
-  const handlePatchStage = async (key: "stage_a" | "stage_b", patch: Record<string, unknown>) => {
+  const handlePatchStage = (key: "stage_a" | "stage_b", patch: Record<string, unknown>) => {
     if (!activeCase) return;
+    const cid = activeCase.case_id;
     setCases((prev) =>
       prev.map((c) =>
-        c.case_id === activeCase.case_id
+        c.case_id === cid
           ? {
               ...c,
               [key]: { ...((c[key] as unknown as Record<string, unknown>) ?? {}), ...patch }
@@ -326,11 +408,23 @@ export const App: React.FC = () => {
           : c
       )
     );
-    try {
-      await patchCase(activeCase.case_id, { [key]: patch });
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to save edit");
+    const existing = pendingPatchesRef.current[cid];
+    if (existing?.timer !== null && existing?.timer !== undefined) {
+      window.clearTimeout(existing.timer);
     }
+    const mergedPatch =
+      existing && existing.stageKey === key ? { ...existing.patch, ...patch } : { ...patch };
+    const timer = window.setTimeout(() => {
+      void flushCasePatch(cid);
+    }, 220);
+    pendingPatchesRef.current[cid] = { stageKey: key, patch: mergedPatch, timer };
+  };
+
+  const handleSelectCase = (caseId: string) => {
+    if (activeCase && activeCase.case_id !== caseId) {
+      void flushCasePatch(activeCase.case_id);
+    }
+    void selectCase(caseId);
   };
 
   const handleStepCase = (delta: number) => {
@@ -340,7 +434,7 @@ export const App: React.FC = () => {
       Math.min(cases.length - 1, (activeIndex >= 0 ? activeIndex : 0) + delta)
     );
     const next = cases[nextIdx];
-    if (next) void selectCase(next.case_id);
+    if (next) handleSelectCase(next.case_id);
   };
 
   useEffect(() => {
@@ -364,8 +458,10 @@ export const App: React.FC = () => {
     setErrorBanner("");
     try {
       if (pendingConfirm.kind === "wipe_case") {
+        cancelPendingPatch(pendingConfirm.caseId);
         await wipeCase(pendingConfirm.caseId);
       } else {
+        cancelPendingPatch();
         await purgeSession();
       }
       setPendingConfirm(null);
@@ -507,7 +603,7 @@ export const App: React.FC = () => {
             <div
               key={c.case_id}
               className={`queue-item ${isActive ? "active" : ""}`}
-              onClick={() => void selectCase(c.case_id)}
+              onClick={() => handleSelectCase(c.case_id)}
               onDragOver={mode === "desktop" ? (e) => e.preventDefault() : undefined}
               onDrop={
                 mode === "desktop"
@@ -824,9 +920,31 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {hubDisconnected && (
+        <div className="flag-box flag-warning" style={{ borderRadius: 0 }}>
+          Waiting for JeffAutomation Local Hub (127.0.0.1:47821)...
+        </div>
+      )}
+
       {errorBanner && (
-        <div className="flag-box flag-error" style={{ borderRadius: 0 }}>
-          {errorBanner}
+        <div
+          className="flag-box flag-error"
+          style={{
+            borderRadius: 0,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8
+          }}
+        >
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            style={{ fontSize: 10, padding: "2px 6px", flexShrink: 0 }}
+            onClick={() => setErrorBanner("")}
+          >
+            Dismiss
+          </button>
         </div>
       )}
 

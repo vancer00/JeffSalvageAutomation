@@ -142,12 +142,20 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             >
               <input
                 type="number"
+                step={1}
+                min={0}
                 value={b.records_inspection_duration_min ?? ""}
-                onChange={(e) =>
-                  onPatchStageB({
-                    records_inspection_duration_min: e.target.value ? Number(e.target.value) : null
-                  })
-                }
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    onPatchStageB({ records_inspection_duration_min: null });
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (Number.isInteger(n) && n >= 0) {
+                    onPatchStageB({ records_inspection_duration_min: n });
+                  }
+                }}
               />
             </FieldWithCrop>
             {renderDateField("records_inspection_date", "Record Inspection Date")}
@@ -166,12 +174,20 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             >
               <input
                 type="number"
+                step={1}
+                min={0}
                 value={b.physical_inspection_duration_min ?? ""}
-                onChange={(e) =>
-                  onPatchStageB({
-                    physical_inspection_duration_min: e.target.value ? Number(e.target.value) : null
-                  })
-                }
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    onPatchStageB({ physical_inspection_duration_min: null });
+                    return;
+                  }
+                  const n = Number(raw);
+                  if (Number.isInteger(n) && n >= 0) {
+                    onPatchStageB({ physical_inspection_duration_min: n });
+                  }
+                }}
               />
             </FieldWithCrop>
             {renderDateField("physical_inspection_date", "Physical Inspection Date")}
@@ -324,7 +340,14 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 <input
                   placeholder="First Name"
                   value={b.applicant_first_name}
-                  onChange={(e) => onPatchStageB({ applicant_first_name: e.target.value })}
+                  onChange={(e) => {
+                    const nextFirst = e.target.value;
+                    const full = [nextFirst, b.applicant_middle_name, b.applicant_last_name]
+                      .filter(Boolean)
+                      .join(" ")
+                      .trim();
+                    onPatchStageB({ applicant_first_name: nextFirst, applicant_full_name: full });
+                  }}
                 />
               </div>
               <div className="split-field-col">
@@ -335,7 +358,14 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 <input
                   placeholder="Middle (Optional)"
                   value={b.applicant_middle_name}
-                  onChange={(e) => onPatchStageB({ applicant_middle_name: e.target.value })}
+                  onChange={(e) => {
+                    const nextMiddle = e.target.value;
+                    const full = [b.applicant_first_name, nextMiddle, b.applicant_last_name]
+                      .filter(Boolean)
+                      .join(" ")
+                      .trim();
+                    onPatchStageB({ applicant_middle_name: nextMiddle, applicant_full_name: full });
+                  }}
                 />
               </div>
               <div className="split-field-col">
@@ -346,7 +376,14 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                 <input
                   placeholder="Last Name"
                   value={b.applicant_last_name}
-                  onChange={(e) => onPatchStageB({ applicant_last_name: e.target.value })}
+                  onChange={(e) => {
+                    const nextLast = e.target.value;
+                    const full = [b.applicant_first_name, b.applicant_middle_name, nextLast]
+                      .filter(Boolean)
+                      .join(" ")
+                      .trim();
+                    onPatchStageB({ applicant_last_name: nextLast, applicant_full_name: full });
+                  }}
                 />
               </div>
             </div>
@@ -597,7 +634,8 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             copyValue={b.officer_badge_number || profile.badge_number}
           >
             <input
-              value={b.officer_badge_number || profile.badge_number}
+              placeholder={profile.badge_number || "Badge #"}
+              value={b.officer_badge_number}
               onChange={(e) => onPatchStageB({ officer_badge_number: e.target.value })}
             />
           </FieldWithCrop>
@@ -607,7 +645,8 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             copyValue={b.svi_number || profile.svi_number}
           >
             <input
-              value={b.svi_number || profile.svi_number}
+              placeholder={profile.svi_number || "SVI #"}
+              value={b.svi_number}
               onChange={(e) => onPatchStageB({ svi_number: e.target.value })}
             />
           </FieldWithCrop>
