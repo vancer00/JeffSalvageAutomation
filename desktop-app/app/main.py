@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ SINGLE_INSTANCE_MUTEX = "Global\\JeffAutomation_SingleInstance_Mutex"
 HUB_HOST = "127.0.0.1"
 HUB_PORT = 47821
 HUB_URL = f"http://{HUB_HOST}:{HUB_PORT}"
+_STARTUP_LOG_MAX_BYTES = 131_072  # 128 KB cap for PII-free startup-timings.log
 
 
 def __getattr__(name: str) -> Any:
@@ -51,30 +53,198 @@ def _import_tray_symbols() -> tuple[Any, Any, Any]:
     return DesktopLifecycleController, DesktopWindowJsApi, build_tray_icon_image
 
 
-def unblock_windows_zone_identifiers(root_dir: Path | None = None) -> int:
+def _resolve_launcher_data_dir() -> Path:
+    """Resolve %LOCALAPPDATA%\\JeffAutomation without importing local-hub/pydantic."""
+    env_override = os.getenv("JEFF_AUTOMATION_DATA_DIR")
+    if env_override:
+        return Path(env_override)
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "JeffAutomation"
+    return Path.home() / ".jeff_automation"
+
+
+def _get_process_age_ms() -> float | None:
+    """Return ms elapsed since OS CreateProcess via Win32 GetProcessTimes (PII-free)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(wintypes.FILETIME)]
+        kernel32.GetSystemTimeAsFileTime.restype = None
+
+        c_time = wintypes.FILETIME()
+        e_time = wintypes.FILETIME()
+        k_time = wintypes.FILETIME()
+        u_time = wintypes.FILETIME()
+        now_ft = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(c_time),
+            ctypes.byref(e_time),
+            ctypes.byref(k_time),
+            ctypes.byref(u_time),
+        ):
+            return None
+        kernel32.GetSystemTimeAsFileTime(ctypes.byref(now_ft))
+
+        created = (c_time.dwHighDateTime << 32) | c_time.dwLowDateTime
+        now = (now_ft.dwHighDateTime << 32) | now_ft.dwLowDateTime
+        if now < created:
+            return None
+        return round((now - created) / 10_000.0, 1)
+    except Exception:
+        return None
+
+
+class StartupTimer:
+    """Records PII-free startup phase timings to %LOCALAPPDATA%\\JeffAutomation\\logs."""
+
+    def __init__(self, log_path: Path | None = None) -> None:
+        self._t0 = time.perf_counter()
+        self._kernel_ms = _get_process_age_ms()
+        self._marks: list[tuple[str, float]] = []
+        self._lock = threading.Lock()
+        self._flushed = False
+        self._log_path = (
+            log_path
+            if log_path is not None
+            else (_resolve_launcher_data_dir() / "logs" / "startup-timings.log")
+        )
+
+    def mark(self, phase: str) -> float:
+        elapsed_ms = round((time.perf_counter() - self._t0) * 1000.0, 1)
+        with self._lock:
+            self._marks.append((phase, elapsed_ms))
+        return elapsed_ms
+
+    def format_line(self, app_version: str = "") -> str:
+        ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        parts = [ts]
+        if app_version:
+            parts.append(f"v={app_version}")
+        if self._kernel_ms is not None:
+            parts.append(f"kernel_to_main={self._kernel_ms:.1f}ms")
+        with self._lock:
+            for name, ms in self._marks:
+                parts.append(f"{name}={ms:.1f}ms")
+        return " ".join(parts)
+
+    def flush(self, app_version: str = "") -> Path | None:
+        with self._lock:
+            if self._flushed:
+                return self._log_path
+            self._flushed = True
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                self._log_path.exists()
+                and self._log_path.stat().st_size > _STARTUP_LOG_MAX_BYTES
+            ):
+                backup = self._log_path.with_suffix(".log.1")
+                os.replace(self._log_path, backup)
+            line = self.format_line(app_version=app_version) + "\n"
+            with self._log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+            return self._log_path
+        except OSError:
+            return None
+
+
+def _build_unblock_marker() -> str | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        exe_path = Path(sys.executable).resolve()
+        st = exe_path.stat()
+        return f"{exe_path}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return None
+
+
+def _remove_zone_identifier(fpath: Path) -> bool:
+    ads_path = f"{fpath}:Zone.Identifier"
+    try:
+        os.remove(ads_path)
+        return True
+    except OSError:
+        return False
+
+
+def unblock_windows_zone_identifiers(
+    root_dir: Path | None = None,
+    *,
+    marker_path: Path | None = None,
+) -> int:
     """Strip Windows Mark-of-the-Web (Zone.Identifier) from bundled DLLs before .NET loads.
 
     When a --onedir release zip is downloaded from GitHub and extracted with Windows Explorer,
     Windows stamps Zone.Identifier (Internet Zone) onto extracted DLLs. .NET Framework blocks
     loading Python.Runtime.dll / WebView2 assemblies until that alternate data stream is removed.
+
+    Hardened (#75):
+    - Walks ONLY ``sys._MEIPASS`` (``_internal/``) plus ``sys.executable`` directly (never walks
+      parent directories like Downloads/Desktop/OneDrive and never double-walks ``_internal/``).
+    - Uses a lightweight version/exe-mtime marker so repeat launches skip the filesystem walk.
     """
     if sys.platform != "win32":
         return 0
-    targets: list[Path] = []
-    if root_dir is not None:
-        targets.append(root_dir)
-    else:
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            targets.append(Path(meipass))
-        if getattr(sys, "frozen", False):
-            exe_dir = Path(sys.executable).resolve().parent
-            if exe_dir not in targets:
-                targets.append(exe_dir)
+
+    explicit_root = root_dir is not None
+    effective_marker: Path | None = None
+    current_marker: str | None = None
+
+    if not explicit_root:
+        current_marker = _build_unblock_marker()
+        if current_marker is not None:
+            effective_marker = (
+                marker_path
+                if marker_path is not None
+                else (_resolve_launcher_data_dir() / "config" / "unblock-marker.txt")
+            )
+            try:
+                if (
+                    effective_marker.is_file()
+                    and effective_marker.read_text(encoding="utf-8").strip() == current_marker
+                ):
+                    return 0
+            except OSError:
+                pass
 
     removed = 0
     seen: set[Path] = set()
-    for base in targets:
+    walk_dirs: list[Path] = []
+    single_files: list[Path] = []
+
+    if explicit_root and root_dir is not None:
+        walk_dirs.append(root_dir)
+    else:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            walk_dirs.append(Path(meipass))
+        if getattr(sys, "frozen", False):
+            single_files.append(Path(sys.executable).resolve())
+
+    for fpath in single_files:
+        if fpath in seen or not fpath.is_file():
+            continue
+        seen.add(fpath)
+        if _remove_zone_identifier(fpath):
+            removed += 1
+
+    for base in walk_dirs:
         if not base.exists():
             continue
         for dirpath, _dirnames, filenames in os.walk(base):
@@ -85,12 +255,16 @@ def unblock_windows_zone_identifiers(root_dir: Path | None = None) -> int:
                 if fpath in seen:
                     continue
                 seen.add(fpath)
-                ads_path = f"{fpath}:Zone.Identifier"
-                try:
-                    os.remove(ads_path)
+                if _remove_zone_identifier(fpath):
                     removed += 1
-                except OSError:
-                    pass
+
+    if effective_marker is not None and current_marker is not None:
+        try:
+            effective_marker.parent.mkdir(parents=True, exist_ok=True)
+            effective_marker.write_text(current_marker, encoding="utf-8")
+        except OSError:
+            pass
+
     return removed
 
 
@@ -163,8 +337,23 @@ def signal_existing_instance_to_focus(timeout: float = 0.8) -> bool:
         return False
 
 
-def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
+def wait_for_hub_ready(
+    timeout_seconds: float = 10.0,
+    *,
+    server: Any = None,
+    server_thread: threading.Thread | None = None,
+) -> bool:
+    """Wait for Local Hub startup via in-process Uvicorn signal (avoids loopback SYN stall)."""
     deadline = time.monotonic() + timeout_seconds
+    if server is not None:
+        while time.monotonic() < deadline:
+            if getattr(server, "started", False):
+                return True
+            if server_thread is not None and not server_thread.is_alive():
+                return False
+            time.sleep(0.015)
+        return False
+
     while time.monotonic() < deadline:
         try:
             if _local_http_request(f"{HUB_URL}/api/health", method="GET", timeout=0.5) == 200:
@@ -176,8 +365,12 @@ def wait_for_hub_ready(timeout_seconds: float = 10.0) -> bool:
 
 
 def main() -> int:
+    timer = StartupTimer()
+    app_version = ""
+
     # 1. Check single-instance lock FIRST before any heavy imports or disk walks (#73)
     is_primary, _mutex_handle = acquire_single_instance_lock()
+    timer.mark("mutex")
     if not is_primary:
         signal_existing_instance_to_focus()
         return 0
@@ -185,9 +378,11 @@ def main() -> int:
     # 2. Show zero-dependency native Win32 splash modal immediately
     splash = StartupSplashModal(initial_status="Starting up…")
     splash.start()
+    timer.mark("splash_shown")
     try:
         splash.set_status("Preparing runtime…")
         unblock_windows_zone_identifiers()
+        timer.mark("unblock")
 
         # Defer all heavy imports until the splash modal is visible on screen
         import pystray
@@ -195,11 +390,15 @@ def main() -> int:
         import webview
 
         desktop_ctrl_cls, js_api_cls, build_tray_icon_image = _import_tray_symbols()
+        timer.mark("imports_done")
 
         splash.set_status("Starting Local Hub…")
         create_hub_app = _load_local_hub_factory()
+        timer.mark("hub_factory")
         hub_app = create_hub_app()
+        app_version = str(getattr(hub_app, "version", "") or "")
         store = hub_app.state.store
+        timer.mark("hub_created")
 
         uvicorn_cfg = uvicorn.Config(
             hub_app,
@@ -226,7 +425,9 @@ def main() -> int:
 
         server_thread = threading.Thread(target=server.run, daemon=True)
         server_thread.start()
-        if not wait_for_hub_ready():
+        if not wait_for_hub_ready(server=server, server_thread=server_thread):
+            timer.mark("hub_failed")
+            timer.flush(app_version=app_version)
             splash.close()
             _show_native_error(
                 "JeffAutomation Startup Error",
@@ -234,6 +435,7 @@ def main() -> int:
                 f"Check if another process is using port {HUB_PORT}.",
             )
             return 1
+        timer.mark("hub_ready")
 
         splash.set_status("Initializing System Tray…")
 
@@ -273,6 +475,7 @@ def main() -> int:
         updater.set_menu_refresh_callback(tray_icon.update_menu)
         tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
         tray_thread.start()
+        timer.mark("tray_started")
 
         splash.set_status("Loading Desktop UI…")
         js_api = js_api_cls(controller)
@@ -292,9 +495,12 @@ def main() -> int:
 
         def _on_window_shown() -> None:
             controller.configure_native_window()
+            timer.mark("window_shown")
             splash.set_status("Almost ready…")
 
         def _on_window_loaded() -> None:
+            timer.mark("window_loaded")
+            timer.flush(app_version=app_version)
             splash.close()
 
         window.events.closing += controller.handle_window_closing
@@ -303,8 +509,17 @@ def main() -> int:
         window.events.maximized += controller.handle_window_maximized
         window.events.restored += controller.handle_window_restored
 
-        webview.start(gui="edgechromium")
+        # Reuse persistent WebView2 profile for faster warm boots; all /api/* routes send no-store
+        webview_cache_dir = store.data_dir / "webview-cache"
+        webview_cache_dir.mkdir(parents=True, exist_ok=True)
+        timer.mark("webview_start")
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=str(webview_cache_dir),
+        )
         splash.close()
+        timer.flush(app_version=app_version)
         server.should_exit = True
         try:
             tray_icon.stop()
@@ -315,6 +530,7 @@ def main() -> int:
         return 0
     finally:
         splash.close()
+        timer.flush(app_version=app_version)
 
 
 if __name__ == "__main__":
