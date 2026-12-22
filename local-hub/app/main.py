@@ -34,6 +34,7 @@ from pydantic import BaseModel, ValidationError
 
 from shared.receipts import reconcile_stage_a_receipts
 from shared.schemas import (
+    CaseStage,
     GpuStatus,
     OfficerProfile,
     StageAData,
@@ -111,8 +112,13 @@ class ConnectionManager:
 class CasePatchRequest(BaseModel):
     display_label: str | None = None
     status: str | None = None
+    stage: CaseStage | None = None
     stage_a: dict[str, Any] | None = None
     stage_b: dict[str, Any] | None = None
+
+
+class MergeCaseRequest(BaseModel):
+    source_case_id: str
 
 
 class AssignReceiptRequest(BaseModel):
@@ -224,18 +230,41 @@ def create_hub_app(
         )
 
         if job.mode == "single":
+            unassigned_before = set(store.unassigned_receipts.keys())
+            existing_before = set(store.cases.keys())
             case = await pipeline.ingest_single_case(
                 payloads, on_gpu_status=_on_gpu_status, on_progress=_on_job_progress
             )
             if job.generation != session_generation:
-                store.wipe_case(case.case_id)
+                if case.case_id not in existing_before:
+                    store.wipe_case(case.case_id)
                 return
             await ws_manager.broadcast("queue_updated", _build_queue_payload())
+            if set(store.unassigned_receipts.keys()) != unassigned_before:
+                await ws_manager.broadcast(
+                    "unassigned_receipts_updated",
+                    {
+                        "unassigned_receipts": [
+                            r.model_dump(mode="json") for r in store.unassigned_receipts.values()
+                        ]
+                    },
+                )
             if not had_active_before:
                 store.active_case_id = case.case_id
                 store.persist_session_state()
                 await ws_manager.broadcast(
                     "active_case_changed", {"active_case_id": case.case_id}
+                )
+            linked_existing = case.case_id in existing_before
+            if linked_existing and case.stage_a is not None and case.stage_b is not None:
+                done_msg = (
+                    f"Grouped into {case.display_label or case.case_id} (TR-13A + B) "
+                    "— ready to review."
+                )
+            else:
+                done_msg = (
+                    f"Extracted {case.display_label or case.case_id} "
+                    f"({job.file_count} file(s)) — ready to review."
                 )
             await ws_manager.broadcast(
                 "extraction_job_completed",
@@ -243,24 +272,28 @@ def create_hub_app(
                     "job_id": job.job_id,
                     "mode": "single",
                     "case_ids": [case.case_id],
-                    "message": (
-                        f"Extracted {case.display_label or case.case_id} "
-                        f"({job.file_count} file(s)) — ready to review."
-                    ),
+                    "message": done_msg,
                 },
             )
         else:
+            existing_before = set(store.cases.keys())
+            unassigned_before = set(store.unassigned_receipts.keys())
             result = await pipeline.ingest_bulk_batch(
                 payloads, on_gpu_status=_on_gpu_status, on_progress=_on_job_progress
             )
             if job.generation != session_generation:
                 for c in result["cases"]:
-                    store.wipe_case(c.case_id)
+                    if c.case_id not in existing_before:
+                        store.wipe_case(c.case_id)
                 for r in result["unassigned_receipts"]:
                     store.wipe_receipt(r.receipt_id)
                 return
             await ws_manager.broadcast("queue_updated", _build_queue_payload())
-            if result["unassigned_receipts"]:
+            if (
+                result["unassigned_receipts"]
+                or result.get("auto_attached_receipts", 0) > 0
+                or set(store.unassigned_receipts.keys()) != unassigned_before
+            ):
                 await ws_manager.broadcast(
                     "unassigned_receipts_updated",
                     {
@@ -274,6 +307,12 @@ def create_hub_app(
                 store.active_case_id = first_id
                 store.persist_session_state()
                 await ws_manager.broadcast("active_case_changed", {"active_case_id": first_id})
+            extras: list[str] = []
+            if result.get("linked_existing_count", 0):
+                extras.append(f"{result['linked_existing_count']} linked A+B")
+            if result.get("auto_attached_receipts", 0):
+                extras.append(f"{result['auto_attached_receipts']} receipt(s) auto-attached")
+            extras_str = f" ({', '.join(extras)})" if extras else ""
             await ws_manager.broadcast(
                 "extraction_job_completed",
                 {
@@ -281,7 +320,7 @@ def create_hub_app(
                     "mode": "batch",
                     "case_ids": [c.case_id for c in result["cases"]],
                     "message": (
-                        f"Batch complete: {len(result['cases'])} vehicle case(s), "
+                        f"Batch complete: {len(result['cases'])} vehicle case(s){extras_str}, "
                         f"{len(result['unassigned_receipts'])} unassigned receipt(s)."
                     ),
                 },
@@ -544,7 +583,7 @@ def create_hub_app(
     def _build_reconciliations() -> dict[str, Any]:
         out: dict[str, Any] = {}
         for cid, c in store.cases.items():
-            if c.stage == "stage_a" and c.stage_a is not None:
+            if c.stage_a is not None:
                 out[cid] = reconcile_stage_a_receipts(c.stage_a).model_dump(mode="json")
         return out
 
@@ -730,6 +769,7 @@ def create_hub_app(
         await _on_progress(
             "upload", f"Starting extraction for {len(payloads)} file(s)...", 0.05
         )
+        unassigned_before = set(store.unassigned_receipts.keys())
         try:
             case = await pipeline.ingest_single_case(
                 payloads, on_gpu_status=_on_gpu_status, on_progress=_on_progress
@@ -739,6 +779,15 @@ def create_hub_app(
         store.active_case_id = case.case_id
         store.persist_session_state()
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
+        if set(store.unassigned_receipts.keys()) != unassigned_before:
+            await ws_manager.broadcast(
+                "unassigned_receipts_updated",
+                {
+                    "unassigned_receipts": [
+                        r.model_dump(mode="json") for r in store.unassigned_receipts.values()
+                    ]
+                },
+            )
         await ws_manager.broadcast("active_case_changed", {"active_case_id": case.case_id})
         return case.model_dump(mode="json")
 
@@ -756,6 +805,7 @@ def create_hub_app(
         await _on_progress(
             "batch", f"Starting batch extraction for {len(payloads)} file(s)...", 0.05
         )
+        unassigned_before = set(store.unassigned_receipts.keys())
         try:
             result = await pipeline.ingest_bulk_batch(
                 payloads, on_gpu_status=_on_gpu_status, on_progress=_on_progress
@@ -763,7 +813,11 @@ def create_hub_app(
         finally:
             await _on_progress("batch", "Batch extraction complete", 1.0, active=False)
         await ws_manager.broadcast("queue_updated", _build_queue_payload())
-        if result["unassigned_receipts"]:
+        if (
+            result["unassigned_receipts"]
+            or result.get("auto_attached_receipts", 0) > 0
+            or set(store.unassigned_receipts.keys()) != unassigned_before
+        ):
             await ws_manager.broadcast(
                 "unassigned_receipts_updated",
                 {
@@ -777,6 +831,8 @@ def create_hub_app(
             "unassigned_receipts": [
                 r.model_dump(mode="json") for r in result["unassigned_receipts"]
             ],
+            "auto_attached_receipts": result.get("auto_attached_receipts", 0),
+            "linked_existing_count": result.get("linked_existing_count", 0),
             "manual_fallback": result["manual_fallback"],
         }
 
@@ -799,17 +855,22 @@ def create_hub_app(
         candidate = existing.model_copy(deep=True)
         if body.display_label is not None:
             candidate.display_label = body.display_label
+        if body.stage is not None:
+            if (body.stage == "stage_a" and candidate.stage_a is not None) or (
+                body.stage == "stage_b" and candidate.stage_b is not None
+            ):
+                candidate.stage = body.stage
 
         try:
-            if body.stage_a is not None and candidate.stage == "stage_a":
-                base = candidate.stage_a.model_dump() if candidate.stage_a else {}
+            if body.stage_a is not None and candidate.stage_a is not None:
+                base = candidate.stage_a.model_dump()
                 merged = _deep_merge(base, body.stage_a)
                 if "applicant_dln" in body.stage_a and "mi_dln" not in body.stage_a:
                     merged.pop("mi_dln", None)
                 candidate.stage_a = StageAData.model_validate(merged)
 
-            if body.stage_b is not None and candidate.stage == "stage_b":
-                base = candidate.stage_b.model_dump() if candidate.stage_b else {}
+            if body.stage_b is not None and candidate.stage_b is not None:
+                base = candidate.stage_b.model_dump()
                 merged = _deep_merge(base, body.stage_b)
                 # Keep inverted Public VIN checkbox synced when one side is patched
                 if "has_public_vin_plate" in body.stage_b and (
@@ -839,11 +900,35 @@ def create_hub_app(
         dumped = updated.model_dump(mode="json")
         recon = (
             reconcile_stage_a_receipts(updated.stage_a).model_dump(mode="json")
-            if updated.stage == "stage_a" and updated.stage_a is not None
+            if updated.stage_a is not None
             else None
         )
         await ws_manager.broadcast("case_updated", {"case": dumped, "reconciliation": recon})
         return dumped
+
+    @app.post("/api/cases/{case_id}/merge", dependencies=[Depends(verify_local_token)])
+    async def merge_cases_endpoint(case_id: str, body: MergeCaseRequest) -> dict[str, Any]:
+        unassigned_before = set(store.unassigned_receipts.keys())
+        try:
+            merged = pipeline.merge_cases(case_id, body.source_case_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        store.active_case_id = merged.case_id
+        store.persist_session_state()
+        await ws_manager.broadcast("queue_updated", _build_queue_payload())
+        await ws_manager.broadcast("active_case_changed", {"active_case_id": merged.case_id})
+        if set(store.unassigned_receipts.keys()) != unassigned_before:
+            await ws_manager.broadcast(
+                "unassigned_receipts_updated",
+                {
+                    "unassigned_receipts": [
+                        r.model_dump(mode="json") for r in store.unassigned_receipts.values()
+                    ]
+                },
+            )
+        return merged.model_dump(mode="json")
 
     @app.get(
         "/api/cases/{case_id}/receipt-reconciliation",
@@ -853,12 +938,17 @@ def create_hub_app(
         case = store.cases.get(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="Case not found")
-        if case.stage != "stage_a" or case.stage_a is None:
-            raise HTTPException(status_code=400, detail="Receipt reconciliation is Stage A only")
+        if case.stage_a is None:
+            raise HTTPException(
+                status_code=400, detail="Receipt reconciliation requires Stage A (TR-13A)"
+            )
         return reconcile_stage_a_receipts(case.stage_a).model_dump(mode="json")
 
     @app.get("/api/cases/{case_id}/portal-payload", dependencies=[Depends(verify_local_token)])
-    async def get_portal_payload(case_id: str) -> dict[str, Any]:
+    async def get_portal_payload(
+        case_id: str,
+        stage: Annotated[CaseStage | None, Query()] = None,
+    ) -> dict[str, Any]:
         case = store.cases.get(case_id)
         if case is None:
             raise HTTPException(status_code=404, detail="Case not found")
@@ -875,10 +965,22 @@ def create_hub_app(
         }
         return {
             "case_id": case.case_id,
-            "stage": case.stage,
+            "stage": stage or case.stage,
+            "available_stages": [
+                s
+                for s, present in (
+                    ("stage_a", case.stage_a is not None),
+                    ("stage_b", case.stage_b is not None),
+                )
+                if present
+            ],
             "flags": [f.model_dump(mode="json") for f in case.flags],
             "date_formats": cfg.date_formats,
-            "pages": case.build_portal_payload(profile, date_formats=iso_date_formats),  # type: ignore[arg-type]
+            "pages": case.build_portal_payload(
+                profile,
+                date_formats=iso_date_formats,  # type: ignore[arg-type]
+                stage=stage,
+            ),
         }
 
     @app.post("/api/cases/{case_id}/assign-receipt", dependencies=[Depends(verify_local_token)])
@@ -892,7 +994,7 @@ def create_hub_app(
         dumped = updated.model_dump(mode="json")
         recon = (
             reconcile_stage_a_receipts(updated.stage_a).model_dump(mode="json")
-            if updated.stage == "stage_a" and updated.stage_a is not None
+            if updated.stage_a is not None
             else None
         )
         await ws_manager.broadcast("case_updated", {"case": dumped, "reconciliation": recon})
