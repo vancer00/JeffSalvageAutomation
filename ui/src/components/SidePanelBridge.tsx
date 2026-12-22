@@ -4,6 +4,8 @@ import type { DateFormat, FieldMappingRecipe, InspectionCase, PortalMappings } f
 
 interface SidePanelBridgeProps {
   activeCase: InspectionCase | null;
+  activeStage?: "stage_a" | "stage_b";
+  onStageChange?: (stage: "stage_a" | "stage_b") => void;
   portalMappings: PortalMappings;
   forceMappingMode?: boolean;
   onMappingModeChange?: (open: boolean) => void;
@@ -342,6 +344,8 @@ async function ensureAndSendToActiveTab(
 
 export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   activeCase,
+  activeStage,
+  onStageChange,
   portalMappings,
   forceMappingMode = false,
   onMappingModeChange,
@@ -381,20 +385,32 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
         return;
       }
 
-      // Guard against accidental cross-stage fill (e.g., Stage A case on a Stage B portal page)
+      const hasStageA = Boolean(activeCase.stage_a);
+      const hasStageB = Boolean(activeCase.stage_b);
+      const hasBothStages = hasStageA && hasStageB;
       const checkPage = targetPageId || detectedPage;
-      if (isPageInOtherStage(checkPage, activeCase.stage)) {
-        const expected = activeCase.stage === "stage_a" ? "Stage A (TR-13A)" : "Stage B (TR-13B)";
-        const actual = checkPage.startsWith("A") ? "Stage A" : "Stage B";
-        setStatusIsError(true);
-        setStatusMsg(
-          `Stage mismatch: portal shows ${actual} (${checkPage}), but the active case is ${expected}. Switch cases or navigate to the matching page.`
-        );
-        return;
+
+      // For dual-stage A+B cases, infer stage from the open portal page; for single-stage, guard mismatch
+      let targetStage: "stage_a" | "stage_b" = activeStage ?? activeCase.stage;
+      if (hasBothStages) {
+        if (checkPage.startsWith("A")) targetStage = "stage_a";
+        else if (checkPage.startsWith("B")) targetStage = "stage_b";
+        onStageChange?.(targetStage);
+      } else {
+        targetStage = hasStageA ? "stage_a" : "stage_b";
+        if (isPageInOtherStage(checkPage, targetStage)) {
+          const expected = targetStage === "stage_a" ? "Stage A (TR-13A)" : "Stage B (TR-13B)";
+          const actual = checkPage.startsWith("A") ? "Stage A" : "Stage B";
+          setStatusIsError(true);
+          setStatusMsg(
+            `Stage mismatch: portal shows ${actual} (${checkPage}), but the active case is ${expected}. Switch cases or navigate to the matching page.`
+          );
+          return;
+        }
       }
 
       const stagePageIds =
-        activeCase.stage === "stage_a"
+        targetStage === "stage_a"
           ? ["A1", "A2", "A3", "A4"]
           : ["B1", "B2", "B3", "B4", "B5", "B6", "B7"];
 
@@ -409,13 +425,13 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
       if (Object.keys(stageMappings).length === 0) {
         setNeedsMappingPrompt(true);
         setStatusIsError(true);
-        setStatusMsg(`No fields mapped for ${activeCase.stage === "stage_a" ? "Stage A" : "Stage B"} yet — open Map Fields.`);
+        setStatusMsg(`No fields mapped for ${targetStage === "stage_a" ? "Stage A" : "Stage B"} yet — open Map Fields.`);
         return;
       }
 
       let payload;
       try {
-        payload = await fetchPortalPayload(activeCase.case_id);
+        payload = await fetchPortalPayload(activeCase.case_id, targetStage);
       } catch (err) {
         setStatusIsError(true);
         setStatusMsg(err instanceof Error ? err.message : "Failed to load portal payload.");
@@ -441,7 +457,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
       const res = await ensureAndSendToActiveTab(
         {
           type: "FILL_VISIBLE_FIELDS",
-          stage: activeCase.stage,
+          stage: targetStage,
           stageMappings,
           stageValues: payload.pages,
           dateFormats: payload.date_formats ?? {}
@@ -474,7 +490,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
         setStatusMsg(String(res.data?.error || res.error || "Open the State portal tab to fill."));
       }
     },
-    [activeCase, detectedPage, onDetectedPageChange, portalMappings]
+    [activeCase, activeStage, detectedPage, onDetectedPageChange, onStageChange, portalMappings]
   );
 
   const connectPortalTab = async () => {
@@ -504,6 +520,7 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
   const mapPageIdRef = useRef(mapPageId);
   const handleFillPageRef = useRef(handleFillPage);
   const onDetectedPageChangeRef = useRef(onDetectedPageChange);
+  const onStageChangeRef = useRef(onStageChange);
   const onMappingsUpdatedRef = useRef(onMappingsUpdated);
 
   useEffect(() => {
@@ -525,6 +542,9 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
     onDetectedPageChangeRef.current = onDetectedPageChange;
   }, [onDetectedPageChange]);
   useEffect(() => {
+    onStageChangeRef.current = onStageChange;
+  }, [onStageChange]);
+  useEffect(() => {
     onMappingsUpdatedRef.current = onMappingsUpdated;
   }, [onMappingsUpdated]);
 
@@ -539,7 +559,12 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
           const pageId = String(msg.pageId || "");
           setDetectedPage(pageId);
           onDetectedPageChangeRef.current(pageId);
-          if (pageId && autoFillOnLoadRef.current && activeCaseRef.current) {
+          const curCase = activeCaseRef.current;
+          if (curCase?.stage_a && curCase?.stage_b) {
+            if (pageId.startsWith("A")) onStageChangeRef.current?.("stage_a");
+            else if (pageId.startsWith("B")) onStageChangeRef.current?.("stage_b");
+          }
+          if (pageId && autoFillOnLoadRef.current && curCase) {
             await handleFillPageRef.current(pageId, true);
           }
         } else if (msg.type === "PICK_CANCELLED") {
@@ -798,12 +823,13 @@ export const SidePanelBridge: React.FC<SidePanelBridgeProps> = ({
                 type="button"
                 style={{ fontSize: 10, padding: "2px 6px" }}
                 onClick={() => {
-                  const target = detectedPage || (activeCase?.stage === "stage_b" ? "B1" : "A1");
+                  const fallbackStage = activeStage ?? activeCase?.stage ?? "stage_a";
+                  const target = detectedPage || (fallbackStage === "stage_b" ? "B1" : "A1");
                   setMapPageId(target);
                   setMappingOpen(true);
                 }}
               >
-                Map {detectedPage || (activeCase?.stage === "stage_b" ? "B1" : "A1")}
+                Map {detectedPage || ((activeStage ?? activeCase?.stage) === "stage_b" ? "B1" : "A1")}
               </button>
             )}
           </div>

@@ -51,6 +51,8 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 }) => {
   const a: StageAData = caseData.stage_a!;
   const [tab, setTab] = useState<StageATab>("A1");
+  const cropFor = (field: string): FieldCropMeta | undefined =>
+    caseData.crops[`stage_a:${field}`] ?? caseData.crops[field];
 
   const docPageCount = (docId: string): number =>
     caseData.documents.find((d) => d.document_id === docId)?.page_count ?? 1;
@@ -62,7 +64,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
     fallbackPageIndex: number,
     label: string
   ) => {
-    const crop = caseData.crops[cropKey];
+    const crop = cropFor(cropKey);
     if (crop && onFocusCrop) {
       onFocusCrop(crop, label);
       return;
@@ -180,7 +182,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 ? "Business / Owner Name (Split from TR-13A Combined Box)"
                 : "Individual Owner Name — First / Middle / Last (Split from TR-13A Box)"
             }
-            crop={caseData.crops.owner_name_and_dln}
+            crop={cropFor("owner_name_and_dln")}
             onFocusCrop={onFocusCrop}
             copyValue={a.ownership_type === "Business" ? a.owner_name : undefined}
             badge={
@@ -271,7 +273,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 
           <FieldWithCrop
             label="Police Complaint Number (Handwritten on Title if Present)"
-            crop={caseData.crops.police_complaint_number}
+            crop={cropFor("police_complaint_number")}
             onFocusCrop={onFocusCrop}
             copyValue={a.police_complaint_number}
           >
@@ -289,7 +291,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Street Address"
-            crop={caseData.crops.owner_street}
+            crop={cropFor("owner_street")}
             onFocusCrop={onFocusCrop}
             copyValue={a.owner_address.street}
           >
@@ -303,7 +305,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           <div className="row-3">
             <FieldWithCrop
               label="City"
-              crop={caseData.crops.owner_city}
+              crop={cropFor("owner_city")}
               onFocusCrop={onFocusCrop}
               copyValue={a.owner_address.city}
             >
@@ -316,7 +318,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="State"
-              crop={caseData.crops.owner_state}
+              crop={cropFor("owner_state")}
               onFocusCrop={onFocusCrop}
               copyValue={a.owner_address.state}
             >
@@ -335,7 +337,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="ZIP Code"
-              crop={caseData.crops.owner_zip}
+              crop={cropFor("owner_zip")}
               onFocusCrop={onFocusCrop}
               copyValue={a.owner_address.zip_code}
             >
@@ -392,7 +394,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Vehicle VIN"
-            crop={caseData.crops.vin}
+            crop={cropFor("vin")}
             flags={flagsFor("vin")}
             onApplySuggestion={(sug) => onPatchStageA({ vin: sug })}
             onFocusCrop={onFocusCrop}
@@ -415,7 +417,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Vehicle Title Number"
-              crop={caseData.crops.title_number}
+              crop={cropFor("title_number")}
               onFocusCrop={onFocusCrop}
               copyValue={a.title_number}
             >
@@ -427,7 +429,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="Vehicle Title State"
-              crop={caseData.crops.title_state}
+              crop={cropFor("title_state")}
               onFocusCrop={onFocusCrop}
               copyValue={a.title_state}
             >
@@ -447,8 +449,8 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
             label="Mechanic Certificate Number"
             crop={
               a.selected_mechanic_index === 1
-                ? caseData.crops.mechanic_2_cert_number
-                : caseData.crops.mechanic_1_cert_number
+                ? cropFor("mechanic_2_cert_number")
+                : cropFor("mechanic_1_cert_number")
             }
             onFocusCrop={onFocusCrop}
             copyValue={a.mechanic_number}
@@ -483,7 +485,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
 
           <FieldWithCrop
             label="Applicant Driver's License / State ID (Always collected — even for Businesses)"
-            crop={caseData.crops.owner_name_and_dln}
+            crop={cropFor("owner_name_and_dln")}
             onFocusCrop={onFocusCrop}
             copyValue={a.has_dln ? a.applicant_dln : ""}
           >
@@ -721,7 +723,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                 <span className="note-location-badge">TR-13A Page 1 · Part 2 Explanation</span>
                 <div className="note-entry-actions">
                   <CopyButton value={a.tr13a_repairs_explanation} />
-                  {(caseData.crops.repairs_explanation || tr13aDoc) &&
+                  {(cropFor("repairs_explanation") || tr13aDoc) &&
                     (onFocusCrop || onJumpToDocument) && (
                       <button
                         type="button"
@@ -752,7 +754,7 @@ export const StageAReview: React.FC<StageAReviewProps> = ({
                   </span>
                   <div className="note-entry-actions">
                     <CopyButton value={a.tr13a_part4_repairs_inspected} />
-                    {(caseData.crops.part4_repairs_inspected || tr13aDoc) &&
+                    {(cropFor("part4_repairs_inspected") || tr13aDoc) &&
                       (onFocusCrop || onJumpToDocument) && (
                         <button
                           type="button"

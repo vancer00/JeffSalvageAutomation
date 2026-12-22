@@ -45,6 +45,8 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 }) => {
   const b: StageBData = caseData.stage_b!;
   const [tab, setTab] = useState<StageBTab>("B1");
+  const cropFor = (field: string): FieldCropMeta | undefined =>
+    caseData.crops[`stage_b:${field}`] ?? caseData.crops[field];
 
   useEffect(() => {
     if (activePortalPage && ["B1", "B2", "B3", "B4", "B5", "B6", "B7"].includes(activePortalPage)) {
@@ -64,7 +66,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
     return (
       <FieldWithCrop
         label={label}
-        crop={caseData.crops[field]}
+        crop={cropFor(field)}
         flags={flagsFor(field)}
         onFocusCrop={onFocusCrop}
         copyValue={preview?.portal || val}
@@ -113,7 +115,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
       {tab === "B1" && (
         <FieldWithCrop
           label="Red Control Number (Top-Right of TR-13B)"
-          crop={caseData.crops.control_number}
+          crop={cropFor("control_number")}
           flags={flagsFor("control_number")}
           onFocusCrop={onFocusCrop}
           copyValue={b.control_number}
@@ -132,7 +134,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Record Inspection Duration (min)"
-              crop={caseData.crops.records_inspection_duration_min}
+              crop={cropFor("records_inspection_duration_min")}
               onFocusCrop={onFocusCrop}
               copyValue={
                 b.records_inspection_duration_min !== null
@@ -164,7 +166,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Physical Inspection Duration (min)"
-              crop={caseData.crops.physical_inspection_duration_min}
+              crop={cropFor("physical_inspection_duration_min")}
               onFocusCrop={onFocusCrop}
               copyValue={
                 b.physical_inspection_duration_min !== null
@@ -196,7 +198,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Dealer Number (Optional)"
-              crop={caseData.crops.dealer_number}
+              crop={cropFor("dealer_number")}
               onFocusCrop={onFocusCrop}
               copyValue={b.dealer_number}
             >
@@ -207,7 +209,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="Inspection Fee"
-              crop={caseData.crops.inspection_fee}
+              crop={cropFor("inspection_fee")}
               onFocusCrop={onFocusCrop}
               copyValue={b.inspection_fee}
             >
@@ -226,7 +228,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Inspection Street Address"
-            crop={caseData.crops.inspection_street}
+            crop={cropFor("inspection_street")}
             onFocusCrop={onFocusCrop}
             copyValue={b.inspection_address.street}
           >
@@ -242,7 +244,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-3">
             <FieldWithCrop
               label="City"
-              crop={caseData.crops.inspection_city_zip}
+              crop={cropFor("inspection_city_zip")}
               onFocusCrop={onFocusCrop}
               copyValue={b.inspection_address.city}
             >
@@ -257,7 +259,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="State (Default MI)"
-              crop={caseData.crops.inspection_city_zip}
+              crop={cropFor("inspection_city_zip")}
               onFocusCrop={onFocusCrop}
               copyValue={b.inspection_address.state}
             >
@@ -333,7 +335,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Applicant Name (Split into First / Middle / Last)"
-            crop={caseData.crops.applicant_full_name}
+            crop={cropFor("applicant_full_name")}
             onFocusCrop={onFocusCrop}
           >
             <div className="row-3">
@@ -396,7 +398,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 
           <FieldWithCrop
             label="Applicant Driver's License / PID"
-            crop={caseData.crops.dln_number}
+            crop={cropFor("dln_number")}
             onFocusCrop={onFocusCrop}
             copyValue={b.has_dln ? b.dln_number : ""}
           >
@@ -447,7 +449,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Has Public VIN Plate? (Inverted from TR-13B 'Missing' Checkbox)"
-            crop={caseData.crops.public_vin}
+            crop={cropFor("public_vin")}
             flags={flagsFor("public_vin")}
             onApplySuggestion={(sug) => onPatchStageB({ public_vin: sug })}
             onFocusCrop={onFocusCrop}
@@ -481,7 +483,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           {!b.has_public_vin_plate && (
             <FieldWithCrop
               label="Reason Given for Missing VIN Plate"
-              crop={caseData.crops.missing_vin_plate_reason}
+              crop={cropFor("missing_vin_plate_reason")}
               onFocusCrop={onFocusCrop}
               copyValue={b.missing_vin_plate_reason}
             >
@@ -495,7 +497,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Engine Number"
-              crop={caseData.crops.engine_number}
+              crop={cropFor("engine_number")}
               onFocusCrop={onFocusCrop}
               copyValue={b.engine_number}
             >
@@ -507,7 +509,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="Unibody / Secondary VIN (Optional)"
-              crop={caseData.crops.unibody_secondary_vin}
+              crop={cropFor("unibody_secondary_vin")}
               onFocusCrop={onFocusCrop}
               copyValue={b.unibody_secondary_vin}
             >
@@ -524,7 +526,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
           <div className="row-2">
             <FieldWithCrop
               label="Frame / Secondary VIN"
-              crop={caseData.crops.frame_secondary_vin}
+              crop={cropFor("frame_secondary_vin")}
               onFocusCrop={onFocusCrop}
               copyValue={b.frame_secondary_vin}
             >
@@ -538,7 +540,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
             </FieldWithCrop>
             <FieldWithCrop
               label="Transmission Number"
-              crop={caseData.crops.transmission_number}
+              crop={cropFor("transmission_number")}
               onFocusCrop={onFocusCrop}
               copyValue={b.transmission_number}
             >
@@ -554,7 +556,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 
           <FieldWithCrop
             label="VIN from Federal Certificate Label"
-            crop={caseData.crops.federal_cert_label_vin}
+            crop={cropFor("federal_cert_label_vin")}
             onFocusCrop={onFocusCrop}
             copyValue={b.federal_cert_label_vin}
           >
@@ -573,7 +575,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Required Major Component Parts Labeling (Federal Theft Law)"
-            crop={caseData.crops.requires_parts_labeling}
+            crop={cropFor("requires_parts_labeling")}
             onFocusCrop={onFocusCrop}
           >
             <select
@@ -595,7 +597,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
                   <FieldWithCrop
                     key={item.key}
                     label={item.label}
-                    crop={caseData.crops[`part_${item.key}`]}
+                    crop={cropFor(`part_${item.key}`)}
                     onFocusCrop={onFocusCrop}
                     copyValue={item.observed_number}
                   >
@@ -617,7 +619,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 
           <FieldWithCrop
             label="Free-Form Comments"
-            crop={caseData.crops.comments}
+            crop={cropFor("comments")}
             onFocusCrop={onFocusCrop}
             copyValue={b.comments}
           >
@@ -634,7 +636,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <FieldWithCrop
             label="Officer's Badge Number (Static Profile Default)"
-            crop={caseData.crops.officer_badge_number}
+            crop={cropFor("officer_badge_number")}
             onFocusCrop={onFocusCrop}
             copyValue={b.officer_badge_number || profile.badge_number}
           >
@@ -647,7 +649,7 @@ export const StageBReview: React.FC<StageBReviewProps> = ({
 
           <FieldWithCrop
             label="SVI Number (Static Profile / Case)"
-            crop={caseData.crops.svi_number}
+            crop={cropFor("svi_number")}
             onFocusCrop={onFocusCrop}
             copyValue={b.svi_number || profile.svi_number}
           >

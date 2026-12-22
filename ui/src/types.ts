@@ -233,6 +233,7 @@ export interface InspectionCase {
   documents: DocumentArtifact[];
   stage_a: StageAData | null;
   stage_b: StageBData | null;
+  pending_receipt_parts?: ReceiptPartItem[];
   crops: Record<string, FieldCropMeta>;
   flags: ValidationFlag[];
   manual_fallback: boolean;

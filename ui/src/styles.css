@@ -348,6 +348,67 @@ button.pill-btn:hover:not(:disabled) {
   color: var(--stage-b-fg);
 }
 
+.pill-stage-ab {
+  background: linear-gradient(135deg, #dbeafe 0%, #ede9fe 100%);
+  color: #3730a3;
+  border: 1px solid #a5b4fc;
+}
+
+.stage-switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-light);
+}
+
+.stage-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.stage-switch-btn:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.stage-switch-btn.active-a {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: var(--primary-border);
+}
+
+.stage-switch-btn.active-b {
+  background: var(--stage-b-bg);
+  color: var(--stage-b-fg);
+  border-color: #c4b5fd;
+}
+
+.merge-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  font-size: 12px;
+  color: #1e3a8a;
+}
+
 .dot {
   width: 7px;
   height: 7px;
