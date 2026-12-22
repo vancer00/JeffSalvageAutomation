@@ -604,10 +604,13 @@ class PageExtractor:
             if isinstance(raw_vins, list)
             else []
         )
+        vehicle_vin_raw = _as_str(raw.get("vehicle_vin"))
+        vehicle_vin = validate_vin(vehicle_vin_raw).normalized if vehicle_vin_raw else ""
         phone_raw = _as_str(raw.get("owner_phone"))
         return {
             "seller": seller,
             "owner_phone": format_us_phone(phone_raw) if phone_raw else "",
+            "vehicle_vin": vehicle_vin,
             "donor_vins": [v for v in donor_vins if v],
             "parts": parts,
         }

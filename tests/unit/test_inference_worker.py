@@ -385,3 +385,40 @@ def test_ollama_client_guards_null_message_payload() -> None:
             await client_obj.aclose()
 
     assert asyncio.run(_run()) == {}
+
+
+def test_receipt_extractor_captures_vehicle_vin_and_donor_vins() -> None:
+    """Verify RECEIPT_PROMPT postprocessor normalizes vehicle_vin alongside donor_vins (#86)."""
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="test-token", page_log_enabled=False)
+    mock = MockVisionClient(
+        [
+            {
+                "seller": "Lansing Collision",
+                "owner_phone": "517-555-0199",
+                "vehicle_vin": "1hgcm82633a004352",
+                "donor_vins": ["1fafp40481f192837"],
+                "parts": [
+                    {
+                        "part_name": "Front Bumper",
+                        "seller": "",
+                        "invoice_or_donor_vin": "1FAFP40481F192837",
+                    }
+                ],
+            }
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer test-token"},
+        files={"file": ("receipt.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "Receipt"},
+    )
+    assert resp.status_code == 200
+    fields = resp.json()["fields"]
+    assert fields["vehicle_vin"] == "1HGCM82633A004352"
+    assert fields["donor_vins"] == ["1FAFP40481F192837"]
+    assert fields["parts"][0]["seller"] == "Lansing Collision"

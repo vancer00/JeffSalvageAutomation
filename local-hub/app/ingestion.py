@@ -19,6 +19,7 @@ from PIL import Image, ImageOps, ImageSequence
 from shared.dates import parse_us_date
 from shared.schemas import (
     AddressData,
+    CaseStage,
     DocumentArtifact,
     DocumentKind,
     FieldCropMeta,
@@ -230,11 +231,238 @@ class HttpWorkerClient:
             raise
 
 
+_VIN_CANDIDATE_RE = re.compile(r"\b([A-HJ-NPR-Z0-9]{17})\b", re.IGNORECASE)
+
+
+def _norm_vin_17(raw: str) -> str:
+    """Return normalized 17-char VIN or empty string."""
+    if not raw:
+        return ""
+    norm = normalize_vin(raw).normalized
+    return norm if len(norm) == 17 else ""
+
+
+def _extract_text_layer_vins(text_lines: list[dict[str, Any]]) -> list[str]:
+    """Extract ISO-3779 check-digit-valid 17-char VINs from embedded PDF text lines."""
+    if not text_lines:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for ln in text_lines:
+        txt = str(ln.get("text", "") or "")
+        for match in _VIN_CANDIDATE_RE.findall(txt):
+            cand = match.upper()
+            if cand in seen or cand.isdigit() or cand.isalpha():
+                continue
+            if validate_vin(cand).check_digit_valid is True:
+                seen.add(cand)
+                found.append(cand)
+    return found
+
+
+def _case_public_vins(case: InspectionCase) -> set[str]:
+    """Collect normalized 17-char Public VINs identifying a case across Stage A & Stage B."""
+    vins: set[str] = set()
+    if case.stage_a is not None:
+        for raw in (case.stage_a.vin, case.stage_a.mechanic_page3_vin):
+            v = _norm_vin_17(raw)
+            if v:
+                vins.add(v)
+    if case.stage_b is not None:
+        pub = _norm_vin_17(case.stage_b.public_vin)
+        if pub:
+            vins.add(pub)
+        else:
+            for raw in (
+                case.stage_b.federal_cert_label_vin,
+                case.stage_b.unibody_secondary_vin,
+                case.stage_b.frame_secondary_vin,
+            ):
+                v = _norm_vin_17(raw)
+                if v:
+                    vins.add(v)
+    return vins
+
+
+def _case_donor_vins(case: InspectionCase) -> set[str]:
+    """Collect normalized 17-char donor part VINs from TR-13A Page 2 (Part 3 table)."""
+    vins: set[str] = set()
+    if case.stage_a is not None:
+        for row in case.stage_a.tr13a_major_parts:
+            v = _norm_vin_17(row.vin_or_id)
+            if v:
+                vins.add(v)
+    return vins
+
+
+def _stage_a_vins(stage_a: StageAData) -> set[str]:
+    out: set[str] = set()
+    for raw in (stage_a.vin, stage_a.mechanic_page3_vin):
+        v = _norm_vin_17(raw)
+        if v:
+            out.add(v)
+    return out
+
+
+def _stage_b_vins(stage_b: StageBData) -> set[str]:
+    pub = _norm_vin_17(stage_b.public_vin)
+    if pub:
+        return {pub}
+    out: set[str] = set()
+    for raw in (
+        stage_b.federal_cert_label_vin,
+        stage_b.unibody_secondary_vin,
+        stage_b.frame_secondary_vin,
+    ):
+        v = _norm_vin_17(raw)
+        if v:
+            out.add(v)
+    return out
+
+
+def _collect_receipt_vins(
+    fields: dict[str, Any], text_lines: list[dict[str, Any]] | None = None
+) -> list[str]:
+    """Collect deduplicated normalized 17-char VINs from extracted receipt fields & text."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        v = _norm_vin_17(_as_str(raw))
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    _add(fields.get("vehicle_vin"))
+    for dv in fields.get("donor_vins") or []:
+        _add(dv)
+    for part in fields.get("parts") or []:
+        if isinstance(part, dict):
+            _add(part.get("invoice_or_donor_vin"))
+    for tv in _extract_text_layer_vins(text_lines or []):
+        _add(tv)
+    return out
+
+
+def _receipt_candidate_vins(receipt: UnassignedReceipt) -> set[str]:
+    """Collect normalized 17-char candidate VINs stored on an UnassignedReceipt."""
+    out: set[str] = set()
+    for raw in receipt.detected_donor_vins:
+        v = _norm_vin_17(raw)
+        if v:
+            out.add(v)
+    for part in receipt.extracted_parts:
+        v = _norm_vin_17(part.invoice_or_donor_vin)
+        if v:
+            out.add(v)
+    return out
+
+
+def _find_unique_companion_case(
+    cases: list[InspectionCase],
+    target_vins: set[str],
+    incoming_stage: CaseStage,
+) -> InspectionCase | None:
+    """Find a unique existing case missing incoming_stage with a matching Public VIN."""
+    if not target_vins:
+        return None
+    matches: list[InspectionCase] = []
+    for c in cases:
+        if incoming_stage == "stage_b" and (c.stage_b is not None or c.stage_a is None):
+            continue
+        if incoming_stage == "stage_a" and (c.stage_a is not None or c.stage_b is None):
+            continue
+        if _case_public_vins(c) & target_vins:
+            matches.append(c)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _find_unique_receipt_target(
+    cases: list[InspectionCase], candidate_vins: set[str]
+) -> InspectionCase | None:
+    """Uniquely match a receipt to a case by Public VIN first, then TR-13A Part 3 donor VIN."""
+    if not candidate_vins:
+        return None
+    pub_matches = [c for c in cases if _case_public_vins(c) & candidate_vins]
+    if pub_matches:
+        return pub_matches[0] if len(pub_matches) == 1 else None
+    donor_matches = [c for c in cases if _case_donor_vins(c) & candidate_vins]
+    return donor_matches[0] if len(donor_matches) == 1 else None
+
+
+def _merge_stage_crops(
+    target_crops: dict[str, FieldCropMeta],
+    new_crops: dict[str, FieldCropMeta],
+    stage: CaseStage,
+) -> None:
+    """Store stage-namespaced crop keys to prevent A/B collisions while keeping legacy aliases."""
+    for key, meta in new_crops.items():
+        if ":" in key:
+            target_crops[key] = meta
+        else:
+            target_crops[f"{stage}:{key}"] = meta
+            target_crops.setdefault(key, meta)
+
+
+def _append_receipt_parts_to_case(case: InspectionCase, parts: list[ReceiptPartItem]) -> None:
+    """Attach receipt parts onto stage_a, or hold in pending_receipt_parts until TR-13A arrives."""
+    if not parts:
+        return
+    if case.stage_a is not None:
+        case.stage_a.receipt_parts.extend(parts)
+    else:
+        case.pending_receipt_parts.extend(parts)
+
+
+def _flush_pending_receipt_parts(case: InspectionCase) -> None:
+    """Move any Public-VIN-matched pending receipt parts onto stage_a once TR-13A is attached."""
+    if case.stage_a is not None and case.pending_receipt_parts:
+        case.stage_a.receipt_parts.extend(case.pending_receipt_parts)
+        case.pending_receipt_parts = []
+
+
+def _build_display_label(case: InspectionCase, fallback_filename: str = "") -> str:
+    """Build a concise human-readable queue label for single-stage or unified A+B cases."""
+    if case.stage_a is not None and case.stage_b is not None:
+        owner = (case.stage_a.owner_name or case.stage_b.owner_name or "").strip()
+        vin = _norm_vin_17(case.stage_a.vin) or _norm_vin_17(case.stage_b.public_vin)
+        ctrl = (case.stage_b.control_number or "").strip()
+        parts: list[str] = []
+        if owner:
+            parts.append(f"{owner} ({vin[-6:]})" if vin else owner)
+        elif vin:
+            parts.append(f"VIN ...{vin[-6:]}")
+        if ctrl:
+            parts.append(f"#{ctrl}")
+        if parts:
+            return " ".join(parts)
+        return fallback_filename or case.display_label or case.case_id
+
+    if case.stage_a is not None:
+        owner = (case.stage_a.owner_name or "").strip()
+        vin = (case.stage_a.vin or "").strip()
+        if owner and vin:
+            return f"{owner} ({vin[-6:]})"
+        if owner:
+            return owner
+        if vin:
+            return f"VIN ...{vin[-6:]}"
+        return fallback_filename or case.display_label or case.case_id
+
+    if case.stage_b is not None:
+        ctrl = (case.stage_b.control_number or "").strip()
+        if ctrl:
+            return f"TR-13B #{ctrl}"
+        return f"TR-13B ({fallback_filename})" if fallback_filename else case.display_label
+
+    return fallback_filename or case.display_label or case.case_id
+
+
 def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
-    """Deterministically compute actionable review flags for Stage A or Stage B."""
+    """Deterministically compute actionable review flags for Stage A, Stage B, or dual A+B."""
     flags: list[ValidationFlag] = []
 
-    if case.stage == "stage_a" and case.stage_a is not None:
+    if case.stage_a is not None:
         a = case.stage_a
         if a.vin:
             v = validate_vin(a.vin, expected_year=a.year, expected_make=a.make)
@@ -266,7 +494,7 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
             a.vin_cross_check_match = None
         # Title State (#25) and blank Owner Phone (Rev. 08/26) intentionally stay unflagged.
 
-    elif case.stage == "stage_b" and case.stage_b is not None:
+    if case.stage_b is not None:
         b = case.stage_b
         if not b.control_number:
             flags.append(
@@ -318,6 +546,18 @@ def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
                             message=f"Invalid date '{raw_d}': {parsed.error}",
                         )
                     )
+
+    if case.stage_a is not None and case.stage_b is not None:
+        va = normalize_vin(case.stage_a.vin).normalized if case.stage_a.vin else ""
+        vb = normalize_vin(case.stage_b.public_vin).normalized if case.stage_b.public_vin else ""
+        if va and vb and va != vb:
+            flags.append(
+                ValidationFlag(
+                    field="public_vin",
+                    severity="error",
+                    message=f"Stage A VIN ({va}) != Stage B Public VIN ({vb})",
+                )
+            )
 
     case.flags = flags
     if case.manual_fallback:
@@ -565,6 +805,139 @@ class IngestionPipeline:
             )
         )
 
+    def _relocate_document_to_case(
+        self,
+        source_case_id: str,
+        target_case_id: str,
+        doc: DocumentArtifact,
+        safe_filename: str,
+    ) -> DocumentArtifact:
+        """Copy a document's PDF and rendered page PNGs into target_case_id and rewrite URLs."""
+        src_pdf = self._store.resolve_asset_path(
+            f"cases/{source_case_id}/pdfs/{doc.document_id}_{safe_filename}"
+        )
+        if src_pdf and src_pdf.exists():
+            self._store.save_asset_bytes(
+                f"cases/{target_case_id}/pdfs/{doc.document_id}_{safe_filename}",
+                src_pdf.read_bytes(),
+            )
+        new_urls: list[str] = []
+        for idx, old_url in enumerate(doc.page_image_urls):
+            old_rel = old_url.removeprefix("/api/assets/")
+            old_path = self._store.resolve_asset_path(old_rel)
+            if old_path and old_path.exists():
+                new_rel = f"cases/{target_case_id}/pages/{doc.document_id}_p{idx}.png"
+                self._store.save_asset_bytes(new_rel, old_path.read_bytes())
+                new_urls.append(f"/api/assets/{new_rel}")
+            else:
+                new_urls.append(old_url)
+        return doc.model_copy(update={"page_image_urls": new_urls})
+
+    def _relocate_crops_to_case(
+        self,
+        source_case_id: str,
+        target_case_id: str,
+        crops: dict[str, FieldCropMeta],
+    ) -> dict[str, FieldCropMeta]:
+        """Copy crop PNGs from source_case_id into target_case_id and rewrite crop URLs."""
+        relocated: dict[str, FieldCropMeta] = {}
+        old_prefix = f"/api/assets/cases/{source_case_id}/"
+        new_prefix = f"/api/assets/cases/{target_case_id}/"
+        for key, meta in crops.items():
+            new_crop_url = meta.crop_url
+            if meta.crop_url.startswith(old_prefix):
+                old_rel = meta.crop_url.removeprefix("/api/assets/")
+                old_path = self._store.resolve_asset_path(old_rel)
+                if old_path and old_path.exists():
+                    new_rel = old_rel.replace(
+                        f"cases/{source_case_id}/", f"cases/{target_case_id}/", 1
+                    )
+                    self._store.save_asset_bytes(new_rel, old_path.read_bytes())
+                    new_crop_url = meta.crop_url.replace(old_prefix, new_prefix, 1)
+            new_enh_url = meta.enhanced_crop_url
+            if meta.enhanced_crop_url.startswith(old_prefix):
+                old_rel = meta.enhanced_crop_url.removeprefix("/api/assets/")
+                old_path = self._store.resolve_asset_path(old_rel)
+                if old_path and old_path.exists():
+                    new_rel = old_rel.replace(
+                        f"cases/{source_case_id}/", f"cases/{target_case_id}/", 1
+                    )
+                    self._store.save_asset_bytes(new_rel, old_path.read_bytes())
+                    new_enh_url = meta.enhanced_crop_url.replace(old_prefix, new_prefix, 1)
+            relocated[key] = meta.model_copy(
+                update={"crop_url": new_crop_url, "enhanced_crop_url": new_enh_url}
+            )
+        return relocated
+
+    def _sweep_unassigned_receipts(self) -> list[str]:
+        """Auto-attach any unassigned receipts that now uniquely match an open case's VIN(s)."""
+        attached: list[str] = []
+        receipt_ids = list(self._store.unassigned_receipts.keys())
+        if not receipt_ids:
+            return attached
+        for rid in receipt_ids:
+            rec = self._store.unassigned_receipts.get(rid)
+            if rec is None:
+                continue
+            cand_vins = _receipt_candidate_vins(rec)
+            if not cand_vins:
+                continue
+            all_cases = list(self._store.cases.values())
+            target = _find_unique_receipt_target(all_cases, cand_vins)
+            if target is None:
+                continue
+            try:
+                self.assign_receipt_to_case(rid, target.case_id, allow_pending=True)
+                attached.append(rid)
+            except (KeyError, ValueError):
+                continue
+        return attached
+
+    def merge_cases(self, target_case_id: str, source_case_id: str) -> InspectionCase:
+        """Merge two complementary single-stage cases (A + B) into target_case_id."""
+        if target_case_id == source_case_id:
+            raise ValueError("Cannot merge a case into itself")
+        target = self._store.cases.get(target_case_id)
+        source = self._store.cases.get(source_case_id)
+        if target is None:
+            raise KeyError(f"Target case not found: {target_case_id}")
+        if source is None:
+            raise KeyError(f"Source case not found: {source_case_id}")
+        if target.stage_a is not None and source.stage_a is not None:
+            raise ValueError("Both cases already contain Stage A (TR-13A) data")
+        if target.stage_b is not None and source.stage_b is not None:
+            raise ValueError("Both cases already contain Stage B (TR-13B) data")
+
+        target_copy = target.model_copy(deep=True)
+        for doc in source.documents:
+            relocated_doc = self._relocate_document_to_case(
+                source_case_id, target_case_id, doc, doc.filename
+            )
+            target_copy.documents.append(relocated_doc)
+
+        relocated_crops = self._relocate_crops_to_case(
+            source_case_id, target_case_id, source.crops
+        )
+        source_stage: CaseStage = "stage_a" if source.stage_a is not None else "stage_b"
+        _merge_stage_crops(target_copy.crops, relocated_crops, source_stage)
+
+        if target_copy.stage_a is None and source.stage_a is not None:
+            target_copy.stage_a = source.stage_a.model_copy(deep=True)
+        if target_copy.stage_b is None and source.stage_b is not None:
+            target_copy.stage_b = source.stage_b.model_copy(deep=True)
+            target_copy.stage = "stage_b"
+        if source.pending_receipt_parts:
+            _append_receipt_parts_to_case(target_copy, source.pending_receipt_parts)
+        _flush_pending_receipt_parts(target_copy)
+
+        target_copy.manual_fallback = target_copy.manual_fallback and source.manual_fallback
+        target_copy.display_label = _build_display_label(target_copy)
+        recompute_case_flags(target_copy)
+        saved = self._store.upsert_case(target_copy)
+        self._store.wipe_case(source_case_id)
+        self._sweep_unassigned_receipts()
+        return self._store.cases.get(saved.case_id, saved)
+
     def _finalize_single_case_sync(
         self,
         case_id: str,
@@ -574,43 +947,39 @@ class IngestionPipeline:
             tuple[str, str, int, Image.Image, list[dict[str, Any]], DocumentKind, dict[str, Any]]
         ],
     ) -> InspectionCase:
-        """Build Stage A / Stage B case, slice crops, and persist on worker thread."""
+        """Build or cross-day VIN-merge Stage A / Stage B case, slice crops, and persist."""
         has_tr13b = any(k == "TR-13B" for _, _, _, _, _, k, _ in page_results)
         has_tr13a = any(
             k in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"} for _, _, _, _, _, k, _ in page_results
         )
-        stage = "stage_b" if (has_tr13b and not has_tr13a) else "stage_a"
+        both_stages = has_tr13a and has_tr13b
+        primary_stage: CaseStage = "stage_b" if has_tr13b else "stage_a"
 
-        crops: dict[str, FieldCropMeta] = {}
-        if stage == "stage_b":
-            merged_fields: dict[str, Any] = {}
+        built_stage_a: StageAData | None = None
+        built_stage_b: StageBData | None = None
+        crops_a: dict[str, FieldCropMeta] = {}
+        crops_b: dict[str, FieldCropMeta] = {}
+        pending_parts: list[ReceiptPartItem] = []
+        receipt_vins: set[str] = set()
+
+        if has_tr13b:
+            merged_b_fields: dict[str, Any] = {}
             for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
-                crops.update(
-                    self._save_template_crops(
-                        case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
-                    )
-                )
                 if kind == "TR-13B":
-                    merged_fields.update(fields)
-            stage_b = self._build_stage_b_from_fields(merged_fields)
-            label = (
-                f"TR-13B #{stage_b.control_number}"
-                if stage_b.control_number
-                else f"TR-13B ({documents[0].filename})"
-            )
-            case = InspectionCase(
-                case_id=case_id,
-                stage="stage_b",
-                display_label=label,
-                documents=documents,
-                stage_b=stage_b,
-                crops=crops,
-                manual_fallback=not worker_online,
-            )
-        else:
+                    crops_b.update(
+                        self._save_template_crops(
+                            case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
+                        )
+                    )
+                    merged_b_fields.update(fields)
+            built_stage_b = self._build_stage_b_from_fields(merged_b_fields)
+
+        if has_tr13a or not has_tr13b:
             stage_a = StageAData()
             for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
-                crops.update(
+                if kind == "TR-13B":
+                    continue
+                crops_a.update(
                     self._save_template_crops(
                         case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
                     )
@@ -623,42 +992,133 @@ class IngestionPipeline:
                     )
                     if kind == "Vehicle_Title":
                         if "title_state" in dyn_crops:
-                            crops["title_state"] = dyn_crops["title_state"]
+                            crops_a["title_state"] = dyn_crops["title_state"]
                         for k, meta in dyn_crops.items():
-                            crops.setdefault(k, meta)
+                            crops_a.setdefault(k, meta)
                     elif kind == "TR-13A_P1" and is_non_0826 and not text_lines:
-                        crops.update(dyn_crops)
+                        crops_a.update(dyn_crops)
                 self._apply_extracted_to_stage_a(
                     stage_a, kind, fields, doc_id, page_index=pg_idx
                 )
                 if (
                     kind == "TR-13A_P1"
                     and not fields.get("title_state_inferred", True)
-                    and "title_state" not in crops
-                    and "title_number" in crops
+                    and "title_state" not in crops_a
+                    and "title_number" in crops_a
                 ):
-                    crops["title_state"] = crops["title_number"].model_copy(
+                    crops_a["title_state"] = crops_a["title_number"].model_copy(
                         update={"field": "title_state"}
                     )
-            stage_a = StageAData.model_validate(stage_a.model_dump())
-            label = (
-                f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
-                if stage_a.owner_name and stage_a.vin
-                else stage_a.owner_name
-                or (f"VIN ...{stage_a.vin[-6:]}" if stage_a.vin else documents[0].filename)
-            )
-            case = InspectionCase(
-                case_id=case_id,
-                stage="stage_a",
-                display_label=label,
-                documents=documents,
-                stage_a=stage_a,
-                crops=crops,
-                manual_fallback=not worker_online,
-            )
+                if kind == "Receipt":
+                    receipt_vins.update(_collect_receipt_vins(fields, text_lines))
+            built_stage_a = StageAData.model_validate(stage_a.model_dump())
+        else:
+            # Stage B drop may also carry a Title or Receipt PDF alongside TR-13B
+            for doc_id, _, pg_idx, img, text_lines, kind, fields in page_results:
+                if kind == "Vehicle_Title":
+                    if isinstance(fields.get("bboxes"), dict) and fields["bboxes"]:
+                        dyn_crops = self._save_dynamic_crops(
+                            case_id, doc_id, pg_idx, img, fields["bboxes"]
+                        )
+                        for k, meta in dyn_crops.items():
+                            crops_b.setdefault(k, meta)
+                    if built_stage_b is not None:
+                        if _as_str(fields.get("owner_name")) and not built_stage_b.owner_name:
+                            built_stage_b.owner_name = _as_str(fields["owner_name"])
+                        if (
+                            _as_str(fields.get("police_complaint_number"))
+                            and not built_stage_b.police_complaint_number
+                        ):
+                            built_stage_b.police_complaint_number = _as_str(
+                                fields["police_complaint_number"]
+                            )
+                elif kind == "Receipt":
+                    receipt_vins.update(_collect_receipt_vins(fields, text_lines))
+                    for part in fields.get("parts") or []:
+                        if isinstance(part, dict):
+                            pending_parts.append(
+                                ReceiptPartItem(
+                                    part_name=_as_str(part.get("part_name")),
+                                    seller=_as_str(part.get("seller") or fields.get("seller")),
+                                    invoice_or_donor_vin=_as_str(
+                                        part.get("invoice_or_donor_vin")
+                                    ),
+                                    source_document_id=doc_id,
+                                    source_page_index=pg_idx,
+                                )
+                            )
 
+        # Check for an existing open case to auto-group with across days by Public VIN (#86)
+        existing_cases = self._store.list_cases_snapshot()
+        merge_target: InspectionCase | None = None
+        if not both_stages:
+            if has_tr13b and built_stage_b is not None:
+                b_vins = _stage_b_vins(built_stage_b)
+                merge_target = _find_unique_companion_case(existing_cases, b_vins, "stage_b")
+            elif has_tr13a and built_stage_a is not None:
+                a_vins = _stage_a_vins(built_stage_a)
+                merge_target = _find_unique_companion_case(existing_cases, a_vins, "stage_a")
+            elif not has_tr13a and not has_tr13b and receipt_vins:
+                # Standalone Receipt dropped via "+ New Vehicle Case" -> auto-group by VIN!
+                merge_target = _find_unique_receipt_target(existing_cases, receipt_vins)
+
+        if merge_target is not None:
+            target = self._store.cases.get(merge_target.case_id, merge_target).model_copy(deep=True)
+            for doc in documents:
+                relocated_doc = self._relocate_document_to_case(
+                    case_id, target.case_id, doc, doc.filename
+                )
+                target.documents.append(relocated_doc)
+            if crops_a:
+                rel_a = self._relocate_crops_to_case(case_id, target.case_id, crops_a)
+                _merge_stage_crops(target.crops, rel_a, "stage_a")
+            if crops_b:
+                rel_b = self._relocate_crops_to_case(case_id, target.case_id, crops_b)
+                _merge_stage_crops(target.crops, rel_b, "stage_b")
+
+            if has_tr13b and built_stage_b is not None:
+                target.stage_b = built_stage_b
+                target.stage = "stage_b"
+                if pending_parts:
+                    _append_receipt_parts_to_case(target, pending_parts)
+            elif has_tr13a and built_stage_a is not None:
+                target.stage_a = built_stage_a
+                _flush_pending_receipt_parts(target)
+                target.stage = "stage_a"
+            elif built_stage_a is not None and built_stage_a.receipt_parts:
+                _append_receipt_parts_to_case(target, built_stage_a.receipt_parts)
+
+            target.manual_fallback = target.manual_fallback and (not worker_online)
+            target.display_label = _build_display_label(target, documents[0].filename)
+            recompute_case_flags(target)
+            saved = self._store.upsert_case(target)
+            # Clean up temporary upload folder created before merge match was known
+            self._store.wipe_case(case_id)
+            self._sweep_unassigned_receipts()
+            return self._store.cases.get(saved.case_id, saved)
+
+        # No existing companion case matched — create a fresh case (single-stage or dual A+B)
+        all_crops: dict[str, FieldCropMeta] = {}
+        if crops_a:
+            _merge_stage_crops(all_crops, crops_a, "stage_a")
+        if crops_b:
+            _merge_stage_crops(all_crops, crops_b, "stage_b")
+
+        case = InspectionCase(
+            case_id=case_id,
+            stage=primary_stage,
+            documents=documents,
+            stage_a=built_stage_a,
+            stage_b=built_stage_b,
+            pending_receipt_parts=pending_parts if built_stage_a is None else [],
+            crops=all_crops,
+            manual_fallback=not worker_online,
+        )
+        case.display_label = _build_display_label(case, documents[0].filename)
         recompute_case_flags(case)
-        return self._store.upsert_case(case)
+        saved = self._store.upsert_case(case)
+        self._sweep_unassigned_receipts()
+        return self._store.cases.get(saved.case_id, saved)
 
     def _dispatch_wol(self, mac: str, broadcast_ip: str, worker_url: str) -> None:
         """Invoke wol_sender compatibly (passes worker_url when supported, else per-target)."""
@@ -1193,21 +1653,31 @@ class IngestionPipeline:
         worker_online: bool,
         parsed_docs: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Auto-group TR-13A + Title, isolate TR-13B & Receipts, and save crops on worker thread."""
-        created_cases: list[InspectionCase] = []
+        """Auto-group TR-13A + TR-13B + Title + Receipts across days by Public & donor VIN."""
+        touched_cases: list[InspectionCase] = []
+        touched_ids: set[str] = set()
         created_receipts: list[UnassignedReceipt] = []
+        auto_attached_receipts = 0
+        linked_existing_count = 0
 
-        # Track Stage A cases created in this batch (and existing open Stage A cases) for grouping
-        stage_a_by_vin: dict[str, InspectionCase] = {}
+        def _track_case(c: InspectionCase) -> None:
+            if c.case_id not in touched_ids:
+                touched_ids.add(c.case_id)
+                touched_cases.append(c)
+            else:
+                for idx, prev in enumerate(touched_cases):
+                    if prev.case_id == c.case_id:
+                        touched_cases[idx] = c
+                        break
+
+        # Track ALL open cases (existing from prior days + newly created in this batch)
+        all_known_cases: list[InspectionCase] = list(self._store.list_cases_snapshot())
         stage_a_by_owner: dict[str, InspectionCase] = {}
-        for existing in self._store.list_cases_snapshot():
-            if existing.stage == "stage_a" and existing.stage_a:
-                if existing.stage_a.vin:
-                    stage_a_by_vin[normalize_vin(existing.stage_a.vin).normalized] = existing
-                if existing.stage_a.owner_name:
-                    stage_a_by_owner[existing.stage_a.owner_name.strip().lower()] = existing
+        for existing in all_known_cases:
+            if existing.stage_a and existing.stage_a.owner_name:
+                stage_a_by_owner[existing.stage_a.owner_name.strip().lower()] = existing
 
-        # Process TR-13A & TR-13B first so Vehicle Titles can merge onto their matching Stage A case
+        # Process TR-13A & TR-13B first so Titles and Receipts can merge cleanly
         priority_order = {
             "TR-13A_P1": 0,
             "TR-13A_P2": 0,
@@ -1225,68 +1695,107 @@ class IngestionPipeline:
             page_entries = item["pages"]
 
             if pk == "TR-13B":
-                case_id = f"case-{uuid.uuid4().hex[:8]}"
+                merged: dict[str, Any] = {}
+                for _pg_idx, _img, _text_lines, _kind, fields in page_entries:
+                    merged.update(fields)
+                stage_b = self._build_stage_b_from_fields(merged)
+                b_vins = _stage_b_vins(stage_b)
+
+                target = _find_unique_companion_case(all_known_cases, b_vins, "stage_b")
+                is_merge = target is not None
+                if target is None:
+                    case_id = f"case-{uuid.uuid4().hex[:8]}"
+                    target = InspectionCase(
+                        case_id=case_id,
+                        stage="stage_b",
+                        display_label="",
+                        stage_b=stage_b,
+                        manual_fallback=not worker_online,
+                    )
+                    all_known_cases.append(target)
+                else:
+                    case_id = target.case_id
+                    target.stage_b = stage_b
+                    target.stage = "stage_b"
+                    target.manual_fallback = target.manual_fallback and (not worker_online)
+                    linked_existing_count += 1
+
                 doc_id = f"doc-{uuid.uuid4().hex[:8]}"
                 self._store.save_asset_bytes(
                     f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls: list[str] = []
-                crops: dict[str, FieldCropMeta] = {}
-                merged: dict[str, Any] = {}
-                for pg_idx, img, text_lines, kind, fields in page_entries:
+                crops_b: dict[str, FieldCropMeta] = {}
+                for pg_idx, img, text_lines, kind, _fields in page_entries:
                     from shared.crops import image_to_png_bytes
 
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
-                    crops.update(
+                    crops_b.update(
                         self._save_template_crops(
                             case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
                         )
                     )
-                    merged.update(fields)
-                stage_b = self._build_stage_b_from_fields(merged)
-                case = InspectionCase(
-                    case_id=case_id,
-                    stage="stage_b",
-                    display_label=(
-                        f"TR-13B #{stage_b.control_number}"
-                        if stage_b.control_number
-                        else f"TR-13B ({safe_name})"
-                    ),
-                    documents=[
-                        DocumentArtifact(
-                            document_id=doc_id,
-                            filename=safe_name,
-                            kind="TR-13B",
-                            page_count=len(page_entries),
-                            page_image_urls=page_urls,
-                        )
-                    ],
-                    stage_b=stage_b,
-                    crops=crops,
-                    manual_fallback=not worker_online,
+                _merge_stage_crops(target.crops, crops_b, "stage_b")
+                target.documents.append(
+                    DocumentArtifact(
+                        document_id=doc_id,
+                        filename=safe_name,
+                        kind="TR-13B",
+                        page_count=len(page_entries),
+                        page_image_urls=page_urls,
+                    )
                 )
-                recompute_case_flags(case)
-                self._store.upsert_case(case)
-                created_cases.append(case)
+                target.display_label = _build_display_label(target, safe_name)
+                recompute_case_flags(target)
+                self._store.upsert_case(target)
+                _track_case(target)
+                if not is_merge and target.stage_b is None:
+                    pass
 
             elif pk in {"TR-13A_P1", "TR-13A_P2", "TR-13A_P3"}:
-                case_id = f"case-{uuid.uuid4().hex[:8]}"
+                stage_a = StageAData()
+                # Pre-populate stage_a fields to check for an existing Stage B-only match by VIN
+                for pg_idx, _img, _text_lines, kind, fields in page_entries:
+                    self._apply_extracted_to_stage_a(
+                        stage_a, kind, fields, "preview", page_index=pg_idx
+                    )
+                stage_a_preview = StageAData.model_validate(stage_a.model_dump())
+                a_vins = _stage_a_vins(stage_a_preview)
+                target = _find_unique_companion_case(all_known_cases, a_vins, "stage_a")
+
+                if target is None:
+                    case_id = f"case-{uuid.uuid4().hex[:8]}"
+                    target = InspectionCase(
+                        case_id=case_id,
+                        stage="stage_a",
+                        display_label="",
+                        stage_a=StageAData(),
+                        manual_fallback=not worker_online,
+                    )
+                    all_known_cases.append(target)
+                else:
+                    case_id = target.case_id
+                    target.stage_a = StageAData()
+                    target.stage = "stage_a"
+                    target.manual_fallback = target.manual_fallback and (not worker_online)
+                    linked_existing_count += 1
+
                 doc_id = f"doc-{uuid.uuid4().hex[:8]}"
                 self._store.save_asset_bytes(
                     f"cases/{case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls = []
-                crops = {}
-                stage_a = StageAData()
+                crops_a: dict[str, FieldCropMeta] = {}
+                stage_a_final = target.stage_a if target.stage_a is not None else StageAData()
                 for pg_idx, img, text_lines, kind, fields in page_entries:
                     from shared.crops import image_to_png_bytes
 
                     rel_img = f"cases/{case_id}/pages/{doc_id}_p{pg_idx}.png"
                     self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
                     page_urls.append(f"/api/assets/{rel_img}")
-                    crops.update(
+                    crops_a.update(
                         self._save_template_crops(
                             case_id, doc_id, pg_idx, img, kind, text_lines=text_lines
                         )
@@ -1300,57 +1809,48 @@ class IngestionPipeline:
                         and isinstance(fields.get("bboxes"), dict)
                         and fields["bboxes"]
                     ):
-                        crops.update(
+                        crops_a.update(
                             self._save_dynamic_crops(case_id, doc_id, pg_idx, img, fields["bboxes"])
                         )
                     self._apply_extracted_to_stage_a(
-                        stage_a, kind, fields, doc_id, page_index=pg_idx
+                        stage_a_final, kind, fields, doc_id, page_index=pg_idx
                     )
                     if (
                         kind == "TR-13A_P1"
                         and not fields.get("title_state_inferred", True)
-                        and "title_state" not in crops
-                        and "title_number" in crops
+                        and "title_state" not in crops_a
+                        and "title_number" in crops_a
                     ):
-                        crops["title_state"] = crops["title_number"].model_copy(
+                        crops_a["title_state"] = crops_a["title_number"].model_copy(
                             update={"field": "title_state"}
                         )
-                stage_a = StageAData.model_validate(stage_a.model_dump())
-                label = (
-                    f"{stage_a.owner_name} ({stage_a.vin[-6:]})"
-                    if stage_a.owner_name and stage_a.vin
-                    else stage_a.owner_name or safe_name
+                target.stage_a = StageAData.model_validate(stage_a_final.model_dump())
+                _flush_pending_receipt_parts(target)
+                _merge_stage_crops(target.crops, crops_a, "stage_a")
+                target.documents.append(
+                    DocumentArtifact(
+                        document_id=doc_id,
+                        filename=safe_name,
+                        kind=pk,
+                        page_count=len(page_entries),
+                        page_image_urls=page_urls,
+                    )
                 )
-                case = InspectionCase(
-                    case_id=case_id,
-                    stage="stage_a",
-                    display_label=label,
-                    documents=[
-                        DocumentArtifact(
-                            document_id=doc_id,
-                            filename=safe_name,
-                            kind=pk,
-                            page_count=len(page_entries),
-                            page_image_urls=page_urls,
-                        )
-                    ],
-                    stage_a=stage_a,
-                    crops=crops,
-                    manual_fallback=not worker_online,
-                )
-                recompute_case_flags(case)
-                self._store.upsert_case(case)
-                created_cases.append(case)
-                if stage_a.vin:
-                    stage_a_by_vin[normalize_vin(stage_a.vin).normalized] = case
-                if stage_a.owner_name:
-                    stage_a_by_owner[stage_a.owner_name.strip().lower()] = case
+                target.display_label = _build_display_label(target, safe_name)
+                recompute_case_flags(target)
+                self._store.upsert_case(target)
+                _track_case(target)
+                if target.stage_a.owner_name:
+                    stage_a_by_owner[target.stage_a.owner_name.strip().lower()] = target
 
             elif pk == "Vehicle_Title":
                 title_fields = page_entries[0][4] if page_entries else {}
-                t_vin = normalize_vin(str(title_fields.get("vin", ""))).normalized
+                t_vin = _norm_vin_17(str(title_fields.get("vin", "")))
                 t_owner = str(title_fields.get("owner_name", "")).strip().lower()
-                target = (stage_a_by_vin.get(t_vin) if t_vin else None) or (
+                vin_matches = (
+                    [c for c in all_known_cases if t_vin in _case_public_vins(c)] if t_vin else []
+                )
+                target = (vin_matches[0] if len(vin_matches) == 1 else None) or (
                     stage_a_by_owner.get(t_owner) if t_owner else None
                 )
                 if target is None:
@@ -1362,12 +1862,13 @@ class IngestionPipeline:
                         stage_a=StageAData(),
                         manual_fallback=not worker_online,
                     )
-                    created_cases.append(target)
+                    all_known_cases.append(target)
                 doc_id = f"doc-{uuid.uuid4().hex[:8]}"
                 self._store.save_asset_bytes(
                     f"cases/{target.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
                 )
                 page_urls = []
+                title_crops: dict[str, FieldCropMeta] = {}
                 for pg_idx, img, _text_lines, kind, fields in page_entries:
                     from shared.crops import image_to_png_bytes
 
@@ -1379,13 +1880,28 @@ class IngestionPipeline:
                             target.case_id, doc_id, pg_idx, img, fields["bboxes"]
                         )
                         if "title_state" in dyn_crops:
-                            target.crops["title_state"] = dyn_crops["title_state"]
+                            title_crops["title_state"] = dyn_crops["title_state"]
                         for k, meta in dyn_crops.items():
-                            target.crops.setdefault(k, meta)
-                    if target.stage_a:
+                            title_crops.setdefault(k, meta)
+                    if target.stage_a is not None:
                         self._apply_extracted_to_stage_a(
                             target.stage_a, kind, fields, doc_id, page_index=pg_idx
                         )
+                    elif target.stage_b is not None:
+                        if _as_str(fields.get("owner_name")) and not target.stage_b.owner_name:
+                            target.stage_b.owner_name = _as_str(fields["owner_name"])
+                        if (
+                            _as_str(fields.get("police_complaint_number"))
+                            and not target.stage_b.police_complaint_number
+                        ):
+                            target.stage_b.police_complaint_number = _as_str(
+                                fields["police_complaint_number"]
+                            )
+                if title_crops:
+                    crop_stage: CaseStage = "stage_a" if target.stage_a is not None else "stage_b"
+                    if crop_stage == "stage_a" and "title_state" in title_crops:
+                        target.crops["title_state"] = title_crops["title_state"]
+                    _merge_stage_crops(target.crops, title_crops, crop_stage)
                 if target.stage_a is not None:
                     target.stage_a = StageAData.model_validate(target.stage_a.model_dump())
                 target.documents.append(
@@ -1397,30 +1913,25 @@ class IngestionPipeline:
                         page_image_urls=page_urls,
                     )
                 )
+                target.display_label = _build_display_label(target, safe_name)
                 recompute_case_flags(target)
                 self._store.upsert_case(target)
+                _track_case(target)
 
             else:
-                # Receipts (and Unknown docs) route to the Unassigned Receipts tray
-                # because parts receipts typically carry DONOR vehicle VINs!
-                receipt_id = f"rcpt-{uuid.uuid4().hex[:8]}"
+                # Auto-attach receipt if a Public VIN or TR-13A Part 3 donor VIN uniquely matches!
                 doc_id = f"doc-{uuid.uuid4().hex[:8]}"
-                self._store.save_asset_bytes(
-                    f"receipts/{receipt_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
-                )
-                page_urls = []
                 extracted_parts: list[ReceiptPartItem] = []
-                donor_vins: list[str] = []
+                cand_vins: list[str] = []
+                seen_vins: set[str] = set()
                 seller_hint = ""
-                for pg_idx, img, _text_lines, _, fields in page_entries:
-                    from shared.crops import image_to_png_bytes
-
-                    rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
-                    self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
-                    page_urls.append(f"/api/assets/{rel_img}")
+                for pg_idx, _img, text_lines, _, fields in page_entries:
                     if not seller_hint and fields.get("seller"):
                         seller_hint = str(fields["seller"])
-                    donor_vins.extend(fields.get("donor_vins") or [])
+                    for v in _collect_receipt_vins(fields, text_lines):
+                        if v not in seen_vins:
+                            seen_vins.add(v)
+                            cand_vins.append(v)
                     for part in fields.get("parts") or []:
                         if isinstance(part, dict):
                             extracted_parts.append(
@@ -1434,25 +1945,70 @@ class IngestionPipeline:
                                     source_page_index=pg_idx,
                                 )
                             )
-                rec = UnassignedReceipt(
-                    receipt_id=receipt_id,
-                    document=DocumentArtifact(
-                        document_id=doc_id,
-                        filename=safe_name,
-                        kind="Receipt",
-                        page_count=len(page_entries),
-                        page_image_urls=page_urls,
-                    ),
-                    extracted_parts=extracted_parts,
-                    detected_donor_vins=donor_vins,
-                    seller_hint=seller_hint,
-                )
-                self._store.upsert_unassigned_receipt(rec)
-                created_receipts.append(rec)
+
+                matched_case = _find_unique_receipt_target(all_known_cases, set(cand_vins))
+                if matched_case is not None:
+                    self._store.save_asset_bytes(
+                        f"cases/{matched_case.case_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                    )
+                    page_urls = []
+                    for pg_idx, img, _text_lines, _, _fields in page_entries:
+                        from shared.crops import image_to_png_bytes
+
+                        rel_img = f"cases/{matched_case.case_id}/pages/{doc_id}_p{pg_idx}.png"
+                        self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
+                        page_urls.append(f"/api/assets/{rel_img}")
+                    matched_case.documents.append(
+                        DocumentArtifact(
+                            document_id=doc_id,
+                            filename=safe_name,
+                            kind="Receipt",
+                            page_count=len(page_entries),
+                            page_image_urls=page_urls,
+                        )
+                    )
+                    _append_receipt_parts_to_case(matched_case, extracted_parts)
+                    recompute_case_flags(matched_case)
+                    self._store.upsert_case(matched_case)
+                    _track_case(matched_case)
+                    auto_attached_receipts += 1
+                else:
+                    receipt_id = f"rcpt-{uuid.uuid4().hex[:8]}"
+                    self._store.save_asset_bytes(
+                        f"receipts/{receipt_id}/pdfs/{doc_id}_{safe_name}", raw_bytes
+                    )
+                    page_urls = []
+                    for pg_idx, img, _text_lines, _, _fields in page_entries:
+                        from shared.crops import image_to_png_bytes
+
+                        rel_img = f"receipts/{receipt_id}/pages/{doc_id}_p{pg_idx}.png"
+                        self._store.save_asset_bytes(rel_img, image_to_png_bytes(img))
+                        page_urls.append(f"/api/assets/{rel_img}")
+                    rec = UnassignedReceipt(
+                        receipt_id=receipt_id,
+                        document=DocumentArtifact(
+                            document_id=doc_id,
+                            filename=safe_name,
+                            kind="Receipt",
+                            page_count=len(page_entries),
+                            page_image_urls=page_urls,
+                        ),
+                        extracted_parts=extracted_parts,
+                        detected_donor_vins=cand_vins,
+                        seller_hint=seller_hint,
+                    )
+                    self._store.upsert_unassigned_receipt(rec)
+                    created_receipts.append(rec)
+
+        # Re-sweep any previously unassigned receipts that may now match newly ingested A/B cases
+        swept_ids = self._sweep_unassigned_receipts()
+        auto_attached_receipts += len(swept_ids)
 
         return {
-            "cases": created_cases,
+            "cases": [self._store.cases.get(c.case_id, c) for c in touched_cases],
             "unassigned_receipts": created_receipts,
+            "auto_attached_receipts": auto_attached_receipts,
+            "linked_existing_count": linked_existing_count,
             "manual_fallback": not worker_online,
         }
 
@@ -1538,16 +2094,18 @@ class IngestionPipeline:
             self._finalize_bulk_batch_sync, worker_online, parsed_docs
         )
 
-    def assign_receipt_to_case(self, receipt_id: str, case_id: str) -> InspectionCase:
-        """Move an Unassigned Receipt onto a Stage A case for side-by-side eyeball matching."""
+    def assign_receipt_to_case(
+        self, receipt_id: str, case_id: str, *, allow_pending: bool = False
+    ) -> InspectionCase:
+        """Move an Unassigned Receipt onto a Stage A (or combined A+B) case."""
         receipt = self._store.unassigned_receipts.get(receipt_id)
         if receipt is None:
             raise KeyError(f"Unassigned receipt not found: {receipt_id}")
         case = self._store.cases.get(case_id)
         if case is None:
             raise KeyError(f"Case not found: {case_id}")
-        if case.stage != "stage_a" or case.stage_a is None:
-            raise ValueError("Receipts can only be assigned to Stage A (TR-13A) cases")
+        if case.stage_a is None and not allow_pending:
+            raise ValueError("Receipts can only be assigned to cases with Stage A (TR-13A)")
 
         # Relocate rendered page PNGs into the case folder so wiping the receipt doesn't break URLs
         new_urls: list[str] = []
@@ -1561,7 +2119,7 @@ class IngestionPipeline:
 
         moved_doc = receipt.document.model_copy(update={"page_image_urls": new_urls})
         case.documents.append(moved_doc)
-        case.stage_a.receipt_parts.extend(receipt.extracted_parts)
+        _append_receipt_parts_to_case(case, receipt.extracted_parts)
         recompute_case_flags(case)
         self._store.upsert_case(case)
         self._store.wipe_receipt(receipt_id)

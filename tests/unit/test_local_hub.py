@@ -725,3 +725,297 @@ def test_wol_multi_target_burst_wake_endpoint_and_http_pool_reset(
     assert created_clients[0].is_closed is False
     assert asyncio.run(http_worker.check_health()) is False
     assert created_clients[0].is_closed is True
+
+
+def test_cross_day_vin_grouping_receipt_matching_and_manual_merge(tmp_path: Path) -> None:
+    """Verify A+B cross-day VIN grouping, re-inspection guard, receipt matching & merge (#86)."""
+    _, _, main_mod = _load_hub_modules()
+
+    vin_honda = "1HGCM82633A004352"
+    vin_ford = "1FAFP40481F192837"
+    vin_donor = "2HGFA16568H500112"
+
+    # Helper to check digit-valid VIN used for embedded PDF text scan
+    from shared.vin import compute_check_digit
+
+    vin_donor = vin_donor[:8] + compute_check_digit(vin_donor) + vin_donor[9:]
+
+    responses: list[dict[str, Any]] = [
+        # 1. Day 1: TR-13A (2 pages: P1 + P2 listing donor VIN)
+        {
+            "kind": "TR-13A_P1",
+            "fields": {
+                "owner_name": "Jane Smith",
+                "ownership_type": "Individual",
+                "vin": vin_honda,
+                "dealer_number": "D-STAGE-A",
+                "title_number": "MI-100200",
+                "title_state": "MI",
+                "title_state_inferred": False,
+                "tr13a_repairs_explanation": "Replaced left front fender",
+            },
+        },
+        {
+            "kind": "TR-13A_P2",
+            "fields": {
+                "major_parts": [
+                    {
+                        "part_name": "Left Front Fender",
+                        "year": "2008",
+                        "make": "Honda",
+                        "vin_or_id": vin_donor,
+                        "source_and_address": "LKQ Lansing",
+                    }
+                ]
+            },
+        },
+        # 2. Day 2: TR-13B via single upload -> merges onto Day 1 Stage A case!
+        {
+            "kind": "TR-13B",
+            "fields": {
+                "control_number": "541111",
+                "public_vin": vin_honda,
+                "dealer_number": "D-STAGE-B",
+                "public_vin_plate_missing_checked": False,
+            },
+        },
+        # 3. Re-inspection guard: second TR-13B with same VIN must NOT overwrite stage_b
+        {
+            "kind": "TR-13B",
+            "fields": {
+                "control_number": "542222",
+                "public_vin": vin_honda,
+                "public_vin_plate_missing_checked": False,
+            },
+        },
+        # 4. Bulk batch: receipt matching donor VIN + receipt with Public VIN + ambiguous receipt
+        {
+            "kind": "Receipt",
+            "fields": {
+                "seller": "LKQ Lansing",
+                "donor_vins": [vin_donor],
+                "parts": [{"part_name": "LH Fender", "seller": "LKQ Lansing"}],
+            },
+        },
+        {
+            "kind": "Receipt",
+            "fields": {
+                "seller": "OEM Repair Shop",
+                "vehicle_vin": vin_honda,
+                "parts": [{"part_name": "Hood", "seller": "OEM Repair Shop"}],
+            },
+        },
+        # 5. Standalone Stage B created BEFORE Stage A (reverse order) + receipt with Ford VIN
+        {
+            "kind": "TR-13B",
+            "fields": {
+                "control_number": "549999",
+                "public_vin": vin_ford,
+                "public_vin_plate_missing_checked": False,
+            },
+        },
+        {
+            "kind": "Receipt",
+            "fields": {
+                "seller": "Ford Dealer",
+                "vehicle_vin": vin_ford,
+                "parts": [{"part_name": "Front Bumper", "seller": "Ford Dealer"}],
+            },
+        },
+        # 6. Later TR-13A arrives for Ford -> merges onto Stage B & flushes pending_receipt_parts!
+        {
+            "kind": "TR-13A_P1",
+            "fields": {
+                "owner_name": "Bob Ford",
+                "vin": vin_ford,
+                "tr13a_repairs_explanation": "Replaced front bumper",
+            },
+        },
+        # 7. Same-drop TR-13A + TR-13B into + New Vehicle Case
+        {
+            "kind": "TR-13A_P1",
+            "fields": {
+                "owner_name": "Same Drop Owner",
+                "vin": "1G1YY22G965100001",
+            },
+        },
+        {
+            "kind": "TR-13B",
+            "fields": {
+                "control_number": "550001",
+                "public_vin": "1G1YY22G965100001",
+                "public_vin_plate_missing_checked": False,
+            },
+        },
+        # 8. OCR typo case: Stage A + Stage B land separately, then manual POST /merge combines them
+        {
+            "kind": "TR-13A_P1",
+            "fields": {
+                "owner_name": "Typo Owner",
+                "vin": "1NXBR32E85Z505904",
+            },
+        },
+        {
+            "kind": "TR-13B",
+            "fields": {
+                "control_number": "550123",
+                "public_vin": "1NXBR32EB5Z505904",  # OCR misread 8 as B
+                "public_vin_plate_missing_checked": False,
+            },
+        },
+    ]
+
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "vin_group",
+        worker_client=FakeWorkerClient(responses=responses),
+        render_dpi=72,
+    )
+    with TestClient(app) as client:
+        # Step 1: Day 1 TR-13A
+        r1 = client.post(
+            "/api/cases/upload",
+            files=[
+                ("files", ("day1_tr13a.pdf", _make_pdf_bytes("A", page_count=2), "application/pdf"))
+            ],
+        )
+        assert r1.status_code == 200
+        honda_id = r1.json()["case_id"]
+        assert r1.json()["stage"] == "stage_a"
+        assert r1.json()["stage_b"] is None
+
+        # Step 2: Day 2 TR-13B -> merges into SAME case_id!
+        r2 = client.post(
+            "/api/cases/upload",
+            files=[
+                ("files", ("day2_tr13b.pdf", _make_pdf_bytes("B", page_count=1), "application/pdf"))
+            ],
+        )
+        assert r2.status_code == 200
+        merged = r2.json()
+        assert merged["case_id"] == honda_id
+        assert merged["stage"] == "stage_b"
+        assert merged["stage_a"] is not None
+        assert merged["stage_b"]["control_number"] == "541111"
+        assert "541111" in merged["display_label"]
+        assert "stage_a:dealer_number" in merged["crops"]
+        assert "stage_b:dealer_number" in merged["crops"]
+        assert len(merged["documents"]) == 2
+
+        # Combined portal payload includes BOTH A1-A4 and B1-B7; ?stage= filters cleanly
+        pp_all = client.get(f"/api/cases/{honda_id}/portal-payload").json()
+        assert "A1" in pp_all["pages"] and "B1" in pp_all["pages"]
+        assert sorted(pp_all["available_stages"]) == ["stage_a", "stage_b"]
+        pp_a = client.get(f"/api/cases/{honda_id}/portal-payload?stage=stage_a").json()
+        assert "A1" in pp_a["pages"] and "B1" not in pp_a["pages"]
+        pp_b = client.get(f"/api/cases/{honda_id}/portal-payload?stage=stage_b").json()
+        assert "B1" in pp_b["pages"] and "A1" not in pp_b["pages"]
+
+        # Step 3: Re-inspection TR-13B does NOT overwrite existing stage_b (creates separate case)
+        r3 = client.post(
+            "/api/cases/upload",
+            files=[("files", ("reinsp_tr13b.pdf", _make_pdf_bytes("B2"), "application/pdf"))],
+        )
+        assert r3.status_code == 200
+        reinsp_id = r3.json()["case_id"]
+        assert reinsp_id != honda_id
+
+        # Step 4: Batch upload of donor-VIN receipt + vehicle-VIN receipt -> both auto-attach!
+        # Wait: since reinsp_id also shares vin_honda, vehicle-VIN receipt is ambiguous (2 cases)
+        # and MUST stay unassigned, whereas donor-VIN receipt uniquely matches honda_id!
+        r4 = client.post(
+            "/api/batch/upload",
+            files=[
+                ("files", ("lkq_donor.pdf", _make_pdf_bytes("R1"), "application/pdf")),
+                ("files", ("oem_pub.pdf", _make_pdf_bytes("R2"), "application/pdf")),
+            ],
+        )
+        assert r4.status_code == 200
+        b4 = r4.json()
+        assert b4["auto_attached_receipts"] == 1
+        assert len(b4["unassigned_receipts"]) == 1
+        assert b4["unassigned_receipts"][0]["seller_hint"] == "OEM Repair Shop"
+
+        # Receipt reconciliation works on dual-stage case even while active stage is stage_b!
+        recon = client.get(f"/api/cases/{honda_id}/receipt-reconciliation")
+        assert recon.status_code == 200
+        assert recon.json()["matched_count"] == 1
+
+        # Dual-stage PATCH updates both stage_a and stage_b and flags cross-stage VIN mismatch
+        patch_resp = client.patch(
+            f"/api/cases/{honda_id}",
+            json={
+                "stage": "stage_a",
+                "stage_a": {"owner_phone": "5175551111"},
+                "stage_b": {"public_vin": vin_ford},
+            },
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()
+        assert patched["stage"] == "stage_a"
+        assert patched["stage_a"]["owner_phone"] == "(517) 555-1111"
+        assert any(
+            "Stage A VIN" in f["message"] and f["severity"] == "error" for f in patched["flags"]
+        )
+        # Restore Honda VIN so future assertions stay clean
+        client.patch(f"/api/cases/{honda_id}", json={"stage_b": {"public_vin": vin_honda}})
+
+        # Step 5 & 6: Reverse order (Stage B first, receipt matched via Public VIN, then Stage A)
+        r5 = client.post(
+            "/api/cases/upload",
+            files=[("files", ("ford_b.pdf", _make_pdf_bytes("FB"), "application/pdf"))],
+        )
+        ford_id = r5.json()["case_id"]
+        r6 = client.post(
+            "/api/batch/upload",
+            files=[("files", ("ford_rcpt.pdf", _make_pdf_bytes("FR"), "application/pdf"))],
+        )
+        assert r6.json()["auto_attached_receipts"] == 1
+        assert len(r6.json()["unassigned_receipts"]) == 0
+        r7 = client.post(
+            "/api/cases/upload",
+            files=[("files", ("ford_a.pdf", _make_pdf_bytes("FA"), "application/pdf"))],
+        )
+        assert r7.json()["case_id"] == ford_id
+        assert r7.json()["stage_a"] is not None
+        assert r7.json()["stage_b"] is not None
+        assert r7.json()["pending_receipt_parts"] == []
+        assert len(r7.json()["stage_a"]["receipt_parts"]) == 1
+        assert r7.json()["stage_a"]["receipt_parts"][0]["part_name"] == "Front Bumper"
+
+        # Step 7: Same-drop TR-13A + TR-13B in + New Vehicle Case
+        r8 = client.post(
+            "/api/cases/upload",
+            files=[
+                ("files", ("both_a.pdf", _make_pdf_bytes("BA"), "application/pdf")),
+                ("files", ("both_b.pdf", _make_pdf_bytes("BB"), "application/pdf")),
+            ],
+        )
+        assert r8.status_code == 200
+        assert r8.json()["stage_a"] is not None
+        assert r8.json()["stage_b"] is not None
+        assert r8.json()["stage_b"]["control_number"] == "550001"
+
+        # Step 8: OCR typo causes split cases; manual POST /api/cases/{id}/merge combines them
+        r9 = client.post(
+            "/api/cases/upload",
+            files=[("files", ("typo_a.pdf", _make_pdf_bytes("TA"), "application/pdf"))],
+        )
+        r10 = client.post(
+            "/api/cases/upload",
+            files=[("files", ("typo_b.pdf", _make_pdf_bytes("TB"), "application/pdf"))],
+        )
+        typo_a_id = r9.json()["case_id"]
+        typo_b_id = r10.json()["case_id"]
+        assert typo_a_id != typo_b_id
+        client.patch(
+            f"/api/cases/{typo_b_id}", json={"stage_b": {"public_vin": "1NXBR32E85Z505904"}}
+        )
+        m_resp = client.post(f"/api/cases/{typo_a_id}/merge", json={"source_case_id": typo_b_id})
+        assert m_resp.status_code == 200
+        assert m_resp.json()["case_id"] == typo_a_id
+        assert m_resp.json()["stage_a"] is not None
+        assert m_resp.json()["stage_b"] is not None
+        assert m_resp.json()["stage_b"]["control_number"] == "550123"
+        all_ids = [c["case_id"] for c in client.get("/api/state").json()["cases"]]
+        assert typo_b_id not in all_ids
+        assert typo_a_id in all_ids

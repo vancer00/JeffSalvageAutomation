@@ -506,6 +506,7 @@ class InspectionCase(BaseModel):
     documents: list[DocumentArtifact] = Field(default_factory=list)
     stage_a: StageAData | None = None
     stage_b: StageBData | None = None
+    pending_receipt_parts: list[ReceiptPartItem] = Field(default_factory=list)
     crops: dict[str, FieldCropMeta] = Field(default_factory=dict)
     flags: list[ValidationFlag] = Field(default_factory=list)
     manual_fallback: bool = False
@@ -514,10 +515,20 @@ class InspectionCase(BaseModel):
         self,
         profile: OfficerProfile,
         date_formats: dict[str, DateFormat] | None = None,
+        stage: CaseStage | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """Build page-keyed portal fill payload (A1-A4 or B1-B7)."""
-        if self.stage == "stage_a" and self.stage_a is not None:
-            return self.stage_a.to_portal_pages(profile)
-        if self.stage == "stage_b" and self.stage_b is not None:
-            return self.stage_b.to_portal_pages(profile, date_formats=date_formats)
-        return {}
+        """Build page-keyed portal fill payload (A1-A4, B1-B7, or merged A+B)."""
+        if stage == "stage_a":
+            return self.stage_a.to_portal_pages(profile) if self.stage_a is not None else {}
+        if stage == "stage_b":
+            return (
+                self.stage_b.to_portal_pages(profile, date_formats=date_formats)
+                if self.stage_b is not None
+                else {}
+            )
+        pages: dict[str, dict[str, Any]] = {}
+        if self.stage_a is not None:
+            pages.update(self.stage_a.to_portal_pages(profile))
+        if self.stage_b is not None:
+            pages.update(self.stage_b.to_portal_pages(profile, date_formats=date_formats))
+        return pages

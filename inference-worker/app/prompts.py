@@ -130,10 +130,12 @@ Return ONLY valid JSON:
 }"""
 
 RECEIPT_PROMPT = """Extract a lightweight list of automotive parts from this receipt or repair shop invoice for visual cross-checking against TR-13A repairs.
+If the repaired/subject vehicle's own 17-character VIN is printed (e.g. repair shop invoice header), put it in "vehicle_vin". Put salvage donor vehicle VINs in "donor_vins".
 Return ONLY valid JSON:
 {
   "seller": "",
   "owner_phone": "",
+  "vehicle_vin": "",
   "donor_vins": [""],
   "parts": [
     {
