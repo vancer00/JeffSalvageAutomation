@@ -12,6 +12,7 @@ import {
   enqueueSingleCase,
   fetchHubState,
   fetchWindowState,
+  mergeCases,
   minimizeDesktopWindow,
   patchCase,
   purgeSession,
@@ -93,6 +94,51 @@ const EMPTY_HUB_CONFIG: HubConfig = {
   }
 };
 
+function normalizeVin17(raw: string | undefined): string {
+  if (!raw) return "";
+  const cleaned = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+    .replace(/O/g, "0")
+    .replace(/I/g, "1")
+    .replace(/Q/g, "0");
+  return cleaned.length === 17 ? cleaned : "";
+}
+
+function getStageVins(c: InspectionCase): string[] {
+  const out = new Set<string>();
+  if (c.stage_a) {
+    const v1 = normalizeVin17(c.stage_a.vin);
+    const v2 = normalizeVin17(c.stage_a.mechanic_page3_vin);
+    if (v1) out.add(v1);
+    if (v2) out.add(v2);
+  }
+  if (c.stage_b) {
+    const pub = normalizeVin17(c.stage_b.public_vin);
+    if (pub) {
+      out.add(pub);
+    } else {
+      for (const sec of [
+        c.stage_b.federal_cert_label_vin,
+        c.stage_b.unibody_secondary_vin,
+        c.stage_b.frame_secondary_vin
+      ]) {
+        const sv = normalizeVin17(sec);
+        if (sv) out.add(sv);
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+const STAGE_B_FLAG_FIELDS = new Set([
+  "control_number",
+  "public_vin",
+  "records_inspection_date",
+  "physical_inspection_date",
+  "lein_ncic_check_date"
+]);
+
 const RESIZE_EDGES = ["n", "s", "w", "e", "nw", "ne", "sw", "se"] as const;
 
 const AppBrandIcon: React.FC = () => (
@@ -152,6 +198,8 @@ export const App: React.FC = () => {
   const noticeHandledRef = useRef<string>("");
   const [forceMappingMode, setForceMappingMode] = useState(false);
   const [detectedPage, setDetectedPage] = useState<string>("");
+  const [viewedStage, setViewedStage] = useState<"stage_a" | "stage_b">("stage_a");
+  const [mergingCases, setMergingCases] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [hubDisconnected, setHubDisconnected] = useState<boolean>(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
@@ -304,6 +352,9 @@ export const App: React.FC = () => {
                 // Keep user's in-progress draft fields so typing never jumps the cursor (#56)
                 return {
                   ...c,
+                  documents: updated.documents,
+                  stage_a: c.stage_a ?? updated.stage_a,
+                  stage_b: c.stage_b ?? updated.stage_b,
                   flags: updated.flags,
                   status: updated.status,
                   crops: updated.crops,
@@ -361,7 +412,48 @@ export const App: React.FC = () => {
 
   const activeIndex = cases.findIndex((c) => c.case_id === activeCaseId);
   const activeCase = activeIndex >= 0 ? cases[activeIndex] : (cases[0] ?? null);
-  const stageACases = useMemo(() => cases.filter((c) => c.stage === "stage_a"), [cases]);
+  const stageACases = useMemo(() => cases.filter((c) => Boolean(c.stage_a)), [cases]);
+  const activeHasBothStages = Boolean(activeCase?.stage_a && activeCase?.stage_b);
+  const effectiveStage: "stage_a" | "stage_b" = activeCase
+    ? activeHasBothStages
+      ? viewedStage
+      : activeCase.stage_a
+        ? "stage_a"
+        : "stage_b"
+    : "stage_a";
+
+  // Keep viewedStage aligned when selecting a case or when TR-13B auto-links onto an active case
+  const lastCaseStageKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!activeCase) {
+      lastCaseStageKeyRef.current = "";
+      return;
+    }
+    const sig = `${activeCase.case_id}|${Boolean(activeCase.stage_a)}|${Boolean(activeCase.stage_b)}`;
+    if (lastCaseStageKeyRef.current !== sig) {
+      lastCaseStageKeyRef.current = sig;
+      setViewedStage(activeCase.stage);
+    }
+  }, [activeCase]);
+
+  const matchingMergeCandidate = useMemo(() => {
+    if (!activeCase) return null;
+    const isOnlyA = Boolean(activeCase.stage_a && !activeCase.stage_b);
+    const isOnlyB = Boolean(activeCase.stage_b && !activeCase.stage_a);
+    if (!isOnlyA && !isOnlyB) return null;
+    const myVins = new Set(getStageVins(activeCase));
+    if (myVins.size === 0) return null;
+    const matches = cases.filter((other) => {
+      if (other.case_id === activeCase.case_id) return false;
+      if (isOnlyA && !(other.stage_b && !other.stage_a)) return false;
+      if (isOnlyB && !(other.stage_a && !other.stage_b)) return false;
+      return getStageVins(other).some((v) => myVins.has(v));
+    });
+    if (matches.length !== 1) return null;
+    const sharedVin =
+      getStageVins(matches[0]).find((v) => myVins.has(v)) ?? Array.from(myVins)[0];
+    return { candidate: matches[0], vin: sharedVin };
+  }, [activeCase, cases]);
 
   const handleToggleMaximize = async () => {
     try {
@@ -415,7 +507,10 @@ export const App: React.FC = () => {
       )
     );
     const existing = pendingPatchesRef.current[cid];
-    if (existing?.timer !== null && existing?.timer !== undefined) {
+    if (existing && existing.stageKey !== key) {
+      // Flush edits for the previous stage before switching stageKey so nothing gets dropped
+      void flushCasePatch(cid);
+    } else if (existing?.timer !== null && existing?.timer !== undefined) {
       window.clearTimeout(existing.timer);
     }
     const mergedPatch =
@@ -424,6 +519,43 @@ export const App: React.FC = () => {
       void flushCasePatch(cid);
     }, 220);
     pendingPatchesRef.current[cid] = { stageKey: key, patch: mergedPatch, timer };
+  };
+
+  const handleSwitchStage = (nextStage: "stage_a" | "stage_b") => {
+    if (!activeCase) return;
+    if (pendingPatchesRef.current[activeCase.case_id]) {
+      void flushCasePatch(activeCase.case_id);
+    }
+    setViewedStage(nextStage);
+    if (mode === "desktop") {
+      const targetDoc = activeCase.documents.find((d) =>
+        nextStage === "stage_a" ? d.kind.startsWith("TR-13A") : d.kind === "TR-13B"
+      );
+      if (targetDoc) {
+        setFocusTarget({
+          documentId: targetDoc.document_id,
+          pageIndex: 0,
+          label: nextStage === "stage_a" ? "TR-13A" : "TR-13B",
+          nonce: Date.now()
+        });
+      }
+    }
+  };
+
+  const handleMergeMatchingCases = async () => {
+    if (!activeCase || !matchingMergeCandidate || mergingCases) return;
+    setMergingCases(true);
+    setErrorBanner("");
+    try {
+      await flushCasePatch(activeCase.case_id);
+      await flushCasePatch(matchingMergeCandidate.candidate.case_id);
+      const merged = await mergeCases(activeCase.case_id, matchingMergeCandidate.candidate.case_id);
+      showToast(`Grouped into ${merged.display_label || merged.case_id} (TR-13A + B).`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to group matching cases.");
+    } finally {
+      setMergingCases(false);
+    }
   };
 
   const handleSelectCase = (caseId: string) => {
@@ -635,7 +767,7 @@ export const App: React.FC = () => {
                 mode === "desktop"
                   ? (e) => {
                       const rid = e.dataTransfer.getData("text/receipt-id");
-                      if (rid && c.stage === "stage_a") {
+                      if (rid && Boolean(c.stage_a)) {
                         e.preventDefault();
                         void assignReceipt(c.case_id, rid);
                       }
@@ -644,8 +776,20 @@ export const App: React.FC = () => {
               }
             >
               <div className="queue-item-header">
-                <span className={`pill ${c.stage === "stage_a" ? "pill-stage-a" : "pill-stage-b"}`}>
-                  {c.stage === "stage_a" ? "TR-13A" : "TR-13B"}
+                <span
+                  className={`pill ${
+                    c.stage_a && c.stage_b
+                      ? "pill-stage-ab"
+                      : c.stage === "stage_a"
+                        ? "pill-stage-a"
+                        : "pill-stage-b"
+                  }`}
+                >
+                  {c.stage_a && c.stage_b
+                    ? "TR-13A + B"
+                    : c.stage === "stage_a"
+                      ? "TR-13A"
+                      : "TR-13B"}
                 </span>
                 {unresolvedCount > 0 ? (
                   <span className="pill pill-waking">{unresolvedCount} flag(s)</span>
@@ -664,14 +808,31 @@ export const App: React.FC = () => {
     </div>
   );
 
+  const stageAFlagCount = activeCase
+    ? activeCase.flags.filter((f) => !f.resolved && !STAGE_B_FLAG_FIELDS.has(f.field)).length
+    : 0;
+  const stageBFlagCount = activeCase
+    ? activeCase.flags.filter((f) => !f.resolved && STAGE_B_FLAG_FIELDS.has(f.field)).length
+    : 0;
+
   const reviewPanel = activeCase ? (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
         <div>
           <span
-            className={`pill ${activeCase.stage === "stage_a" ? "pill-stage-a" : "pill-stage-b"}`}
+            className={`pill ${
+              activeHasBothStages
+                ? "pill-stage-ab"
+                : effectiveStage === "stage_a"
+                  ? "pill-stage-a"
+                  : "pill-stage-b"
+            }`}
           >
-            {activeCase.stage === "stage_a" ? "Stage A (TR-13A)" : "Stage B (TR-13B)"}
+            {activeHasBothStages
+              ? "TR-13A + B"
+              : effectiveStage === "stage_a"
+                ? "Stage A (TR-13A)"
+                : "Stage B (TR-13B)"}
           </span>{" "}
           <strong>{activeCase.display_label}</strong>
         </div>
@@ -690,9 +851,55 @@ export const App: React.FC = () => {
         </button>
       </div>
 
-      {activeCase.stage === "stage_a" && activeCase.stage_a && (
+      {matchingMergeCandidate && (
+        <div className="merge-banner" role="status">
+          <span>
+            Matching{" "}
+            <strong>
+              {matchingMergeCandidate.candidate.stage_b ? "Stage B (TR-13B)" : "Stage A (TR-13A)"}
+            </strong>{" "}
+            case found for VIN{" "}
+            <strong className="mono">...{matchingMergeCandidate.vin.slice(-6)}</strong>
+          </span>
+          <button
+            type="button"
+            className="primary"
+            disabled={mergingCases}
+            onClick={() => void handleMergeMatchingCases()}
+          >
+            {mergingCases ? "Grouping..." : "Group Together"}
+          </button>
+        </div>
+      )}
+
+      {activeHasBothStages && (
+        <div className="stage-switcher" role="tablist" aria-label="Inspection stage switcher">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveStage === "stage_a"}
+            className={`stage-switch-btn ${effectiveStage === "stage_a" ? "active-a" : ""}`}
+            onClick={() => handleSwitchStage("stage_a")}
+          >
+            <span>Stage A (TR-13A)</span>
+            {stageAFlagCount > 0 && <span className="pill pill-waking">{stageAFlagCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveStage === "stage_b"}
+            className={`stage-switch-btn ${effectiveStage === "stage_b" ? "active-b" : ""}`}
+            onClick={() => handleSwitchStage("stage_b")}
+          >
+            <span>Stage B (TR-13B)</span>
+            {stageBFlagCount > 0 && <span className="pill pill-waking">{stageBFlagCount}</span>}
+          </button>
+        </div>
+      )}
+
+      {effectiveStage === "stage_a" && activeCase.stage_a && (
         <StageAReview
-          key={activeCase.case_id}
+          key={`${activeCase.case_id}-a`}
           caseData={activeCase}
           profile={profile}
           reconciliation={reconciliations[activeCase.case_id] ?? null}
@@ -703,9 +910,9 @@ export const App: React.FC = () => {
         />
       )}
 
-      {activeCase.stage === "stage_b" && activeCase.stage_b && (
+      {effectiveStage === "stage_b" && activeCase.stage_b && (
         <StageBReview
-          key={activeCase.case_id}
+          key={`${activeCase.case_id}-b`}
           caseData={activeCase}
           profile={profile}
           hubConfig={hubConfig}
@@ -1019,6 +1226,8 @@ export const App: React.FC = () => {
         <main className="workspace-sidepanel">
           <SidePanelBridge
             activeCase={activeCase}
+            activeStage={effectiveStage}
+            onStageChange={(st) => setViewedStage(st)}
             portalMappings={portalMappings}
             forceMappingMode={forceMappingMode}
             onMappingModeChange={setForceMappingMode}

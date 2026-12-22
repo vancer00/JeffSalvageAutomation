@@ -143,14 +143,30 @@ export async function patchCase(
   });
 }
 
-export async function fetchPortalPayload(caseId: string): Promise<{
+export async function fetchPortalPayload(
+  caseId: string,
+  stage?: "stage_a" | "stage_b"
+): Promise<{
   case_id: string;
   stage: "stage_a" | "stage_b";
+  available_stages?: ("stage_a" | "stage_b")[];
   flags: { field: string; severity: string; message: string; resolved: boolean }[];
   date_formats?: Record<string, string>;
   pages: Record<string, Record<string, unknown>>;
 }> {
-  return apiJson(`/api/cases/${encodeURIComponent(caseId)}/portal-payload`);
+  const query = stage ? `?stage=${encodeURIComponent(stage)}` : "";
+  return apiJson(`/api/cases/${encodeURIComponent(caseId)}/portal-payload${query}`);
+}
+
+export async function mergeCases(
+  targetCaseId: string,
+  sourceCaseId: string
+): Promise<InspectionCase> {
+  return apiJson<InspectionCase>(`/api/cases/${encodeURIComponent(targetCaseId)}/merge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_case_id: sourceCaseId })
+  });
 }
 
 export async function assignReceipt(caseId: string, receiptId: string): Promise<InspectionCase> {
