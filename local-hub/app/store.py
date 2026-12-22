@@ -1,4 +1,4 @@
-"""Ephemeral 24h session store & persistent non-PII config store (Issue #8, #51, #52)."""
+"""Ephemeral session store (7d default) & persistent config store (Issues #8, #51, #52, #85)."""
 
 from __future__ import annotations
 
@@ -302,7 +302,7 @@ class EphemeralSessionStore:
         max_age_hours: int | None = None,
         now: datetime | None = None,
     ) -> dict[str, int]:
-        """Auto-purge cases, receipts, and stray session files older than max_age_hours (24h)."""
+        """Auto-purge cases, receipts, and stray session files older than max_age_hours."""
         hours = (
             max_age_hours
             if max_age_hours is not None

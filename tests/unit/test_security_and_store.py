@@ -154,7 +154,9 @@ def test_hub_origin_guard_csrf_asset_isolation_and_token_masking(tmp_path: Path)
         assert store.load_hub_config().worker_auth_token == "REAL_4080_SECRET"
 
 
-def test_store_path_traversal_blocked_and_concurrent_atomic_saves(tmp_path: Path) -> None:
+def test_store_path_traversal_blocked_and_concurrent_atomic_saves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, store_mod, _, _ = _load_hub_modules()
     store = store_mod.EphemeralSessionStore(data_dir=tmp_path / "data")
     sentinel = store.config_dir / "keep.txt"
@@ -193,10 +195,11 @@ def test_store_path_traversal_blocked_and_concurrent_atomic_saves(tmp_path: Path
         t.join()
     assert errors == []
 
-    # Corrupt hub-config recovers gracefully
+    # Corrupt hub-config recovers gracefully to 7-day (168h) default (#85)
+    monkeypatch.delenv("HUB_SESSION_RETENTION_HOURS", raising=False)
     store.hub_config_path.write_text("{truncated json", encoding="utf-8")
     recovered = store.load_hub_config()
-    assert recovered.session_retention_hours == 24
+    assert recovered.session_retention_hours == 168
 
 
 def test_failed_ingestion_cleans_up_orphaned_pii_files(tmp_path: Path) -> None:

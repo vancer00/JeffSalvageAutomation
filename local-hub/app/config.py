@@ -45,7 +45,7 @@ class HubConfig(BaseModel):
     )
     session_retention_hours: int = Field(
         default_factory=lambda: _env_int(
-            "HUB_SESSION_RETENTION_HOURS", 24, min_val=1, max_val=168
+            "HUB_SESSION_RETENTION_HOURS", 168, min_val=1, max_val=168
         ),
         ge=1,
         le=168,

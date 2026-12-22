@@ -68,9 +68,15 @@ class FakeWorkerClient:
         return self._responses.pop(0)
 
 
-def test_ephemeral_store_wipe_end_shift_and_24h_auto_purge(tmp_path: Path) -> None:
+def test_ephemeral_store_wipe_end_shift_and_retention_auto_purge(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     store_mod, _, _ = _load_hub_modules()
     store = store_mod.EphemeralSessionStore(data_dir=tmp_path)
+
+    # Default retention is 7 days (168 hours) when env override is absent (#85)
+    monkeypatch.delenv("HUB_SESSION_RETENTION_HOURS", raising=False)
+    assert store.load_hub_config().session_retention_hours == 168
 
     # Save persistent OfficerProfile in config/ (including legacy key tolerance)
     store.save_officer_profile(
@@ -84,7 +90,7 @@ def test_ephemeral_store_wipe_end_shift_and_24h_auto_purge(tmp_path: Path) -> No
         )
     )
 
-    # Create a stale case (30 hours old) and a fresh case (1 hour old)
+    # Create a 30-hour-old case and a fresh 1-hour-old case
     stale_time = datetime.now(UTC) - timedelta(hours=30)
     stale_case = InspectionCase(
         case_id="case-old",
@@ -104,7 +110,12 @@ def test_ephemeral_store_wipe_end_shift_and_24h_auto_purge(tmp_path: Path) -> No
     store.upsert_case(fresh_case)
     store.save_asset_bytes("cases/case-fresh/pages/p0.png", b"pngdata")
 
-    # 24h sweeper removes only stale case
+    # Under 7-day (168h) retention, the 30h-old Stage A case survives for next-day TR-13B matching
+    stats_7d = store.purge_stale_items()
+    assert stats_7d["purged_cases"] == 0
+    assert "case-old" in store.cases
+
+    # Explicit 24h retention sweeper removes only stale case
     stats = store.purge_stale_items(max_age_hours=24)
     assert stats["purged_cases"] == 1
     assert "case-old" not in store.cases
