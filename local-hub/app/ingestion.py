@@ -36,7 +36,7 @@ from shared.schemas import (
 from shared.vin import cross_check_tr13a_vins, cross_check_tr13b_vins, normalize_vin, validate_vin
 
 from .store import EphemeralSessionStore
-from .wol import send_wol_packet
+from .wol import is_configured_mac, resolve_wol_targets, send_wol_packet
 
 GpuStatusCallback = Callable[[GpuStatus], Awaitable[None]]
 ProgressCallback = Callable[[str, str, float], Awaitable[None]]
@@ -158,6 +158,7 @@ class HttpWorkerClient:
     def __init__(self, store: EphemeralSessionStore) -> None:
         self._store = store
         self._client: httpx.AsyncClient | None = None
+        self._consecutive_failures = 0
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -169,15 +170,28 @@ class HttpWorkerClient:
             await self._client.aclose()
             self._client = None
 
+    async def _record_probe_failure(self) -> None:
+        self._consecutive_failures += 1
+        # Recycle pooled sockets after repeated failures so stale Wi-Fi/NAT links reset (#82)
+        if self._consecutive_failures >= 2:
+            await self.aclose()
+            self._consecutive_failures = 0
+
     async def check_health(self) -> bool:
         cfg = self._store.load_hub_config()
         url = cfg.worker_url.rstrip("/")
         if not url:
             return False
         try:
-            resp = await self._get_client().get(f"{url}/health", timeout=1.5)
-            return resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
+            resp = await self._get_client().get(f"{url}/health", timeout=2.5)
+            ok = resp.status_code == 200 and resp.json().get("status") in {"ok", "degraded"}
+            if ok:
+                self._consecutive_failures = 0
+                return True
+            await self._record_probe_failure()
+            return False
         except httpx.HTTPError:
+            await self._record_probe_failure()
             return False
 
     async def extract_page(
@@ -200,14 +214,20 @@ class HttpWorkerClient:
             if is_jpeg
             else ("page.png", image_bytes, "image/png")
         )
-        resp = await self._get_client().post(
-            f"{url}/v1/extract-page",
-            headers=headers,
-            files={"file": file_tuple},
-            data=data,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = await self._get_client().post(
+                f"{url}/v1/extract-page",
+                headers=headers,
+                files={"file": file_tuple},
+                data=data,
+            )
+            resp.raise_for_status()
+            self._consecutive_failures = 0
+            return resp.json()
+        except httpx.TransportError:
+            await self.aclose()
+            self._consecutive_failures = 0
+            raise
 
 
 def recompute_case_flags(case: InspectionCase) -> list[ValidationFlag]:
@@ -478,7 +498,7 @@ class IngestionPipeline:
         store: EphemeralSessionStore,
         worker_client: WorkerClientProtocol | None = None,
         wol_sender: Callable[[str, str], bytes] = send_wol_packet,
-        wol_wait_seconds: float = 25.0,
+        wol_wait_seconds: float = 45.0,
         wol_poll_interval: float = 1.5,
         dpi: int = 300,
     ) -> None:
@@ -489,6 +509,8 @@ class IngestionPipeline:
         self._wol_poll_interval = wol_poll_interval
         self._dpi = dpi
         self.gpu_status: GpuStatus = "offline"
+        self.last_wake_error: str = ""
+        self._wake_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
         if hasattr(self._worker, "aclose"):
@@ -638,35 +660,131 @@ class IngestionPipeline:
         recompute_case_flags(case)
         return self._store.upsert_case(case)
 
+    def _dispatch_wol(self, mac: str, broadcast_ip: str, worker_url: str) -> None:
+        """Invoke wol_sender compatibly (passes worker_url when supported, else per-target)."""
+        sig = inspect.signature(self._wol_sender)
+        if "worker_url" in sig.parameters:
+            self._wol_sender(mac, broadcast_ip, worker_url=worker_url)
+            return
+        targets = resolve_wol_targets(broadcast_ip, worker_url=worker_url)
+        last_err: OSError | None = None
+        sent = 0
+        for target in targets:
+            try:
+                self._wol_sender(mac, target)
+                sent += 1
+            except OSError as exc:
+                last_err = exc
+        if sent == 0 and last_err is not None:
+            raise last_err
+
+    async def wake_worker(
+        self,
+        on_gpu_status: GpuStatusCallback | None = None,
+        *,
+        wait_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Probe 4080 server, send Wake-on-LAN burst with retry if offline, and report result."""
+        if self._wake_lock.locked():
+            return {
+                "ok": False,
+                "gpu_status": self.gpu_status,
+                "sent_wol": False,
+                "message": "Already waking or reconnecting to the 4080 server...",
+            }
+        async with self._wake_lock:
+            if await self._worker.check_health():
+                self.last_wake_error = ""
+                self.gpu_status = "ready"
+                if on_gpu_status:
+                    await on_gpu_status("ready")
+                return {
+                    "ok": True,
+                    "gpu_status": "ready",
+                    "sent_wol": False,
+                    "message": "4080 server is online.",
+                }
+
+            cfg = self._store.load_hub_config()
+            mac = (cfg.worker_mac_address or "").strip()
+            if not mac:
+                msg = (
+                    "4080 server is unreachable. Enter its MAC address in Officer Profile "
+                    "to enable Wake-on-LAN."
+                )
+                self.last_wake_error = msg
+                self.gpu_status = "offline"
+                if on_gpu_status:
+                    await on_gpu_status("offline")
+                return {"ok": False, "gpu_status": "offline", "sent_wol": False, "message": msg}
+
+            if not is_configured_mac(mac):
+                msg = f"Invalid 4080 MAC address configured for Wake-on-LAN: {mac}"
+                self.last_wake_error = msg
+                self.gpu_status = "offline"
+                if on_gpu_status:
+                    await on_gpu_status("offline")
+                return {"ok": False, "gpu_status": "offline", "sent_wol": False, "message": msg}
+
+            try:
+                self._dispatch_wol(mac, cfg.worker_broadcast_ip, cfg.worker_url)
+            except (ValueError, OSError) as exc:
+                msg = f"Failed to send Wake-on-LAN packet: {exc}"
+                self.last_wake_error = msg
+                self.gpu_status = "offline"
+                if on_gpu_status:
+                    await on_gpu_status("offline")
+                return {"ok": False, "gpu_status": "offline", "sent_wol": False, "message": msg}
+
+            self.last_wake_error = ""
+            self.gpu_status = "waking"
+            if on_gpu_status:
+                await on_gpu_status("waking")
+
+            total_wait = self._wol_wait_seconds if wait_timeout is None else max(0.0, wait_timeout)
+            started = time.monotonic()
+            deadline = started + total_wait
+            resend_after = min(10.0, total_wait * 0.4) if total_wait >= 0.5 else total_wait + 1.0
+            resent = False
+
+            while time.monotonic() < deadline:
+                await asyncio.sleep(self._wol_poll_interval)
+                if not resent and (time.monotonic() - started) >= resend_after:
+                    resent = True
+                    try:
+                        self._dispatch_wol(mac, cfg.worker_broadcast_ip, cfg.worker_url)
+                    except (ValueError, OSError):
+                        pass
+                if await self._worker.check_health():
+                    self.last_wake_error = ""
+                    self.gpu_status = "ready"
+                    if on_gpu_status:
+                        await on_gpu_status("ready")
+                    return {
+                        "ok": True,
+                        "gpu_status": "ready",
+                        "sent_wol": True,
+                        "message": "4080 server woke up and is now connected.",
+                    }
+
+            msg = (
+                "4080 server did not respond after Wake-on-LAN. Check that the 4080 PC "
+                "is powered on and connected to the LAN."
+            )
+            self.last_wake_error = msg
+            self.gpu_status = "offline"
+            if on_gpu_status:
+                await on_gpu_status("offline")
+            return {"ok": False, "gpu_status": "offline", "sent_wol": True, "message": msg}
+
     async def ensure_worker_ready(
         self,
         on_gpu_status: GpuStatusCallback | None = None,
     ) -> bool:
         """Probe 4080 worker; send Wake-on-LAN if asleep; degrade cleanly if powered off."""
-        if await self._worker.check_health():
-            self.gpu_status = "ready"
-            if on_gpu_status:
-                await on_gpu_status("ready")
+        res = await self.wake_worker(on_gpu_status=on_gpu_status)
+        if res["ok"]:
             return True
-
-        cfg = self._store.load_hub_config()
-        if cfg.worker_mac_address:
-            try:
-                self._wol_sender(cfg.worker_mac_address, cfg.worker_broadcast_ip)
-                self.gpu_status = "waking"
-                if on_gpu_status:
-                    await on_gpu_status("waking")
-                deadline = time.monotonic() + self._wol_wait_seconds
-                while time.monotonic() < deadline:
-                    await asyncio.sleep(self._wol_poll_interval)
-                    if await self._worker.check_health():
-                        self.gpu_status = "ready"
-                        if on_gpu_status:
-                            await on_gpu_status("ready")
-                        return True
-            except (ValueError, OSError):
-                pass
-
         self.gpu_status = "manual"
         if on_gpu_status:
             await on_gpu_status("manual")

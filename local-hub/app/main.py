@@ -45,7 +45,7 @@ from .config import HUB_HOST, HUB_PORT, HubConfig, resolve_ui_dist_dir
 from .ingestion import IngestionPipeline, WorkerClientProtocol, recompute_case_flags
 from .store import EphemeralSessionStore
 from .updater import UpdateManager, UpdateTransportProtocol
-from .wol import send_wol_packet
+from .wol import is_configured_mac, send_wol_packet
 
 _TRUSTED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MASKED_TOKEN_SENTINEL = "__MASKED__"
@@ -159,7 +159,7 @@ def create_hub_app(
     data_dir: Path | None = None,
     worker_client: WorkerClientProtocol | None = None,
     wol_sender: Any = send_wol_packet,
-    wol_wait_seconds: float = 25.0,
+    wol_wait_seconds: float = 45.0,
     wol_poll_interval: float = 1.5,
     require_token: bool = False,
     render_dpi: int = 300,
@@ -348,10 +348,17 @@ def create_hub_app(
                     continue
 
         async def _server_health_monitor() -> None:
+            startup_wake_attempted = False
             while True:
                 if pipeline.gpu_status != "waking":
                     try:
-                        await pipeline.probe_worker_status(_on_gpu_status)
+                        online = await pipeline.probe_worker_status(_on_gpu_status)
+                        if not online and not startup_wake_attempted:
+                            startup_wake_attempted = True
+                            if is_configured_mac(store.load_hub_config().worker_mac_address):
+                                asyncio.create_task(pipeline.wake_worker(_on_gpu_status))
+                        elif online:
+                            startup_wake_attempted = True
                     except Exception:
                         pass
                 await asyncio.sleep(15)
@@ -594,6 +601,10 @@ def create_hub_app(
             "gpu_status": pipeline.gpu_status,
             "case_count": len(store.cases),
         }
+
+    @app.post("/api/worker/wake", dependencies=[Depends(verify_local_token)])
+    async def wake_worker_endpoint() -> dict[str, Any]:
+        return await pipeline.wake_worker(on_gpu_status=_on_gpu_status)
 
     @app.get("/api/updates/status", dependencies=[Depends(verify_local_token)])
     async def get_update_status() -> dict[str, Any]:
