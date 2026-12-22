@@ -85,7 +85,7 @@ const EMPTY_HUB_CONFIG: HubConfig = {
   worker_auth_token: "",
   worker_mac_address: "",
   worker_broadcast_ip: "255.255.255.255",
-  session_retention_hours: 24,
+  session_retention_hours: 168,
   date_formats: {
     records_inspection_date: "DD-MM-YYYY",
     physical_inspection_date: "DD-MM-YYYY",

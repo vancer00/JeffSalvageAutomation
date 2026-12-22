@@ -12,6 +12,12 @@ interface OfficerProfileModalProps {
 }
 
 const DATE_FORMAT_OPTIONS: DateFormat[] = ["DD-MM-YYYY", "MM/DD/YYYY", "MM-DD-YYYY", "YYYY-MM-DD"];
+const RETENTION_PRESETS: Array<{ hours: number; label: string }> = [
+  { hours: 24, label: "24 hours (1 day)" },
+  { hours: 48, label: "48 hours (2 days)" },
+  { hours: 72, label: "72 hours (3 days)" },
+  { hours: 168, label: "168 hours (7 days — Default)" }
+];
 
 export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
   profile,
@@ -155,6 +161,37 @@ export const OfficerProfileModal: React.FC<OfficerProfileModalProps> = ({
                 onChange={(e) => setDraftHub({ ...draftHub, worker_broadcast_ip: e.target.value })}
               />
             </label>
+          </div>
+        </div>
+
+        <div className="card card-alt" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <strong>Session Storage &amp; Auto-Purge Retention</strong>
+          <label>
+            <div className="muted">Auto-Purge Retention</div>
+            <select
+              value={draftHub.session_retention_hours}
+              onChange={(e) =>
+                setDraftHub({
+                  ...draftHub,
+                  session_retention_hours: Number(e.target.value)
+                })
+              }
+            >
+              {!RETENTION_PRESETS.some((p) => p.hours === draftHub.session_retention_hours) && (
+                <option value={draftHub.session_retention_hours}>
+                  {draftHub.session_retention_hours} hours (Custom)
+                </option>
+              )}
+              {RETENTION_PRESETS.map((opt) => (
+                <option key={opt.hours} value={opt.hours}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="muted">
+            Keeps open Stage A cases available across days until matching TR-13B forms are uploaded.{" "}
+            <strong>End Shift &amp; Purge</strong> still wipes all local files immediately.
           </div>
         </div>
 

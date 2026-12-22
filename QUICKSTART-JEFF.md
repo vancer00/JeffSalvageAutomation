@@ -43,7 +43,7 @@
 2. **Drop PDFs:** Drag 1 vehicle's PDFs onto **`+ New Vehicle Case`** (or drop tonight's full pile onto **`Bulk Batch Drop`** and attach any unassigned receipts) in either the Desktop App or the Side Panel.
 3. **Quick Review:** Glance at the cropped handwriting snippets, paste missing Owner Phone numbers on `TR-13A (Rev. 08/26)` from the email, click any VIN repair pill if flagged, and eyeball the 2-column **Receipts Check** tab.
 4. **Fill State Portal:** Click **Fill Page** (or enable **Auto-fill on page load**)—JeffAutomation populates each wizard screen sequentially (including conditional DLN and 14 Theft Law boxes) and **never clicks Next or Submit**.
-5. **End Shift:** Click **End Shift & Purge** (or right-click the System Tray icon → **End Shift & Quit**) to immediately wipe all temporary PDFs/crops from `%LOCALAPPDATA%\JeffAutomation\session\`. *(A 24-hour automatic sweeper also cleans anything forgotten.)*
+5. **End Shift:** Click **End Shift & Purge** (or right-click the System Tray icon → **End Shift & Quit**) to immediately wipe all temporary PDFs/crops from `%LOCALAPPDATA%\JeffAutomation\session\`. *(A 7-day automatic sweeper also cleans anything forgotten — configurable in Officer Profile.)*
 
 ---
 
