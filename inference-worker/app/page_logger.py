@@ -76,7 +76,14 @@ PAGE_CSV_COLUMNS: tuple[str, ...] = (
 )
 
 _ALLOWED_SERVER_EVENTS: frozenset[str] = frozenset(
-    {"startup", "shutdown", "ollama_status_change", "auth_failure"}
+    {
+        "startup",
+        "shutdown",
+        "worker_exit",
+        "worker_restart",
+        "ollama_status_change",
+        "auth_failure",
+    }
 )
 
 
@@ -287,6 +294,8 @@ class PageActivityLogger:
         keep_alive: str = "",
         retention_days: int | None = None,
         ollama_reachable: bool | None = None,
+        exit_code: int | None = None,
+        restart_delay_s: int | None = None,
         endpoint: str = "",
         reason: str = "",
         client_ip: str = "",
@@ -309,6 +318,10 @@ class PageActivityLogger:
             record["retention_days"] = int(retention_days)
         if ollama_reachable is not None:
             record["ollama_reachable"] = bool(ollama_reachable)
+        if exit_code is not None:
+            record["exit_code"] = int(exit_code)
+        if restart_delay_s is not None:
+            record["restart_delay_s"] = max(0, int(restart_delay_s))
         if endpoint:
             record["endpoint"] = str(endpoint)[:64]
         if reason:

@@ -129,6 +129,25 @@ def test_page_logger_writes_jsonl_csv_and_sanitizes_fields(tmp_path: Path) -> No
     )
     assert ev_auth["client_ip"] == "192.168.1.99"
 
+    # Watchdog exit/restart events are allowlisted and PII-free (#81)
+    ev_exit = logger.log_server_event(
+        "worker_exit",
+        exit_code=1,
+        reason="unexpected_exit",
+        client_ip="192.168.1.99",
+    )
+    assert ev_exit["event"] == "worker_exit"
+    assert ev_exit["exit_code"] == 1
+    assert "client_ip" not in ev_exit
+    ev_restart = logger.log_server_event(
+        "worker_restart",
+        exit_code=1,
+        restart_delay_s=5,
+        reason="watchdog_backoff",
+    )
+    assert ev_restart["event"] == "worker_restart"
+    assert ev_restart["restart_delay_s"] == 5
+
 
 def test_page_logger_retention_and_disabled(tmp_path: Path) -> None:
     _, logger_mod, _, _, _ = _load_worker_modules()

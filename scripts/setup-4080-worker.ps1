@@ -82,27 +82,51 @@ if ($needsToken) {
     Write-Host "  Existing INFERENCE_AUTH_TOKEN preserved in .env"
 }
 
-# 4. Register silent Windows Scheduled Task at logon
+# 4. Register silent Windows Scheduled Task (AtStartup + AtLogOn when elevated) (#81)
 if (-not $SkipScheduledTask) {
     Write-Host "[4/5] Registering silent Windows Scheduled Task 'JeffAutomation-4080-Worker'..."
+    $isAdminTask = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator
+    )
     try {
         $action = New-ScheduledTaskAction -Execute "powershell.exe" `
             -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File `"$StartScript`""
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
+            -StartWhenAvailable `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -RestartCount 3 `
+            -RestartCount 999 `
             -RestartInterval (New-TimeSpan -Minutes 1)
-        Register-ScheduledTask `
-            -TaskName "JeffAutomation-4080-Worker" `
-            -Action $action `
-            -Trigger $trigger `
-            -Settings $settings `
-            -Description "Stateless RAM-only JeffAutomation RTX 4080 Vision Worker (LAN port 47822)" `
-            -Force | Out-Null
-        Write-Host "  Scheduled Task registered." -ForegroundColor Green
+        if ($isAdminTask) {
+            $triggers = @(
+                (New-ScheduledTaskTrigger -AtStartup),
+                (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+            )
+            $principal = New-ScheduledTaskPrincipal `
+                -UserId $env:USERNAME `
+                -LogonType S4U `
+                -RunLevel Highest
+            Register-ScheduledTask `
+                -TaskName "JeffAutomation-4080-Worker" `
+                -Action $action `
+                -Trigger $triggers `
+                -Settings $settings `
+                -Principal $principal `
+                -Description "Stateless RAM-only JeffAutomation RTX 4080 Vision Worker (LAN port 47822)" `
+                -Force | Out-Null
+            Write-Host "  Scheduled Task registered (AtStartup + AtLogOn, S4U headless)." -ForegroundColor Green
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            Register-ScheduledTask `
+                -TaskName "JeffAutomation-4080-Worker" `
+                -Action $action `
+                -Trigger $trigger `
+                -Settings $settings `
+                -Description "Stateless RAM-only JeffAutomation RTX 4080 Vision Worker (LAN port 47822)" `
+                -Force | Out-Null
+            Write-Warning "Registered AtLogOn only (non-elevated). Re-run scripts\setup-4080-worker.ps1 as Administrator for unattended boot-time (AtStartup/S4U) supervision."
+        }
     } catch {
         Write-Warning "Could not register Scheduled Task (try running as Administrator): $($_.Exception.Message)"
     }
