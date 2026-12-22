@@ -327,6 +327,17 @@ textarea:focus {
   border: 1px solid var(--danger-border);
 }
 
+button.pill-btn {
+  cursor: pointer;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.pill-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
 .pill-stage-a {
   background: var(--primary-soft);
   color: var(--primary);

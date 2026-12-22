@@ -70,6 +70,15 @@ export async function ackUpdateNotice(): Promise<UpdateStatus> {
   return apiJson<UpdateStatus>("/api/updates/ack-notice", { method: "POST" });
 }
 
+export async function wakeServer(): Promise<{
+  ok: boolean;
+  gpu_status: string;
+  sent_wol: boolean;
+  message: string;
+}> {
+  return apiJson("/api/worker/wake", { method: "POST" });
+}
+
 export async function uploadSingleCase(files: File[]): Promise<InspectionCase> {
   const fd = new FormData();
   for (const f of files) {

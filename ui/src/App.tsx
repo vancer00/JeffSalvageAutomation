@@ -21,6 +21,7 @@ import {
   startDesktopWindowDrag,
   startDesktopWindowResize,
   toggleMaximizeDesktopWindow,
+  wakeServer,
   wipeCase
 } from "./api";
 import { DropZones } from "./components/DropZones";
@@ -144,6 +145,7 @@ export const App: React.FC = () => {
     | null
   >(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [wakingServer, setWakingServer] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [extReloadDismissed, setExtReloadDismissed] = useState(false);
@@ -530,10 +532,28 @@ export const App: React.FC = () => {
         }
       : undefined;
 
+  const handleWakeServer = async () => {
+    if (wakingServer || gpuStatus === "waking") return;
+    setWakingServer(true);
+    setErrorBanner("");
+    try {
+      const res = await wakeServer();
+      if (res.ok) {
+        showToast(res.message || "4080 server connected.");
+      } else {
+        setErrorBanner(res.message || "Could not reach 4080 server.");
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to wake/reconnect to 4080 server.");
+    } finally {
+      setWakingServer(false);
+    }
+  };
+
   const serverPillClass =
     gpuStatus === "ready" || gpuStatus === "busy"
       ? "pill-ready"
-      : gpuStatus === "waking"
+      : gpuStatus === "waking" || wakingServer
         ? "pill-waking"
         : "pill-disconnected";
   const serverPillLabel =
@@ -541,9 +561,9 @@ export const App: React.FC = () => {
       ? "Server Connected"
       : gpuStatus === "busy"
         ? "Server Busy"
-        : gpuStatus === "waking"
+        : gpuStatus === "waking" || wakingServer
           ? "Waking Server..."
-          : "Server Disconnected";
+          : "Server Disconnected · Retry";
 
   const isUpdating =
     updateStatus?.state === "downloading" ||
@@ -768,10 +788,23 @@ export const App: React.FC = () => {
         </div>
 
         <div className="topbar-controls">
-          <span className={`pill ${serverPillClass}`}>
-            <span className="dot" />
-            {serverPillLabel}
-          </span>
+          {gpuStatus === "ready" || gpuStatus === "busy" ? (
+            <span className={`pill ${serverPillClass}`}>
+              <span className="dot" />
+              {serverPillLabel}
+            </span>
+          ) : (
+            <button
+              type="button"
+              className={`pill pill-btn ${serverPillClass}`}
+              disabled={wakingServer || gpuStatus === "waking"}
+              title="Click to wake / reconnect to the 4080 server"
+              onClick={() => void handleWakeServer()}
+            >
+              <span className="dot" />
+              {serverPillLabel}
+            </button>
+          )}
           {mode === "desktop" && (
             <span className={`pill ${wsConnected ? "pill-ready" : "pill-waking"}`}>
               {wsConnected ? "Hub Synced" : "Reconnecting..."}

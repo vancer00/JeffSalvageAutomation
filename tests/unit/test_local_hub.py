@@ -592,3 +592,125 @@ def test_patch_validation_error_returns_422_without_mutating_case(tmp_path: Path
         assert pj["pages"]["B2"]["records_inspection_date"] == "2026-12-10"
         assert "date_formats" in pj
         assert pj["date_formats"]["records_inspection_date"] == "DD-MM-YYYY"
+
+
+def test_wol_multi_target_burst_wake_endpoint_and_http_pool_reset(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify multi-target WoL bursts, POST /api/worker/wake, and HTTP pool recycling (#82)."""
+    store_mod, wol_mod, main_mod = _load_hub_modules()
+    ing_mod = sys.modules["local_hub_pkg.ingestion"]
+
+    assert wol_mod.is_configured_mac("A0:36:BC:AC:A8:3F") is True
+    assert wol_mod.is_configured_mac("00:00:00:00:00:00") is False
+    assert wol_mod.is_configured_mac("") is False
+    assert wol_mod.is_configured_mac("not-a-mac") is False
+    assert wol_mod.derive_subnet_broadcast("http://192.168.1.249:47822") == "192.168.1.255"
+    assert wol_mod.derive_subnet_broadcast("http://127.0.0.1:47822") is None
+    assert wol_mod.resolve_wol_targets("255.255.255.255", "http://192.168.1.249:47822") == [
+        "255.255.255.255",
+        "192.168.1.255",
+    ]
+    assert wol_mod.resolve_wol_targets("192.168.1.255", "http://192.168.1.249:47822") == [
+        "192.168.1.255"
+    ]
+
+    sent_packets: list[tuple[int, str, int]] = []
+
+    class FakeSocket:
+        def __enter__(self) -> FakeSocket:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def setsockopt(self, *_args: Any) -> None:
+            return None
+
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            sent_packets.append((len(data), addr[0], addr[1]))
+            return len(data)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(wol_mod.socket, "socket", lambda *_args, **_kw: FakeSocket())
+        pkt = wol_mod.send_wol_packet(
+            "A0:36:BC:AC:A8:3F",
+            "255.255.255.255",
+            worker_url="http://192.168.1.249:47822",
+            repeat=2,
+        )
+    assert len(pkt) == 102
+    assert len(sent_packets) == 2 * 2 * 2  # repeat=2 x 2 targets x 2 ports (9, 7)
+    assert {addr for _, addr, _ in sent_packets} == {"255.255.255.255", "192.168.1.255"}
+    assert {port for _, _, port in sent_packets} == {9, 7}
+
+    # POST /api/worker/wake reports missing MAC, invalid MAC, and successful wake
+    wol_calls: list[tuple[str, str, str]] = []
+
+    def fake_wol(mac: str, bcast: str, *, worker_url: str = "") -> bytes:
+        wol_calls.append((mac, bcast, worker_url))
+        return pkt
+
+    # 1: r_no_mac, 2: put probe, 3: r_bad_mac, 4: r_ok pre-WoL, 5: r_ok post-WoL -> True
+    worker = FakeWorkerClient(responses=[], online_after_calls=4)
+    app = main_mod.create_hub_app(
+        data_dir=tmp_path / "wake_api",
+        worker_client=worker,
+        wol_sender=fake_wol,
+        wol_wait_seconds=1.0,
+        wol_poll_interval=0.01,
+    )
+    with TestClient(app) as client:
+        # Missing MAC
+        r_no_mac = client.post("/api/worker/wake")
+        assert r_no_mac.status_code == 200
+        assert r_no_mac.json()["ok"] is False
+        assert "MAC address" in r_no_mac.json()["message"]
+
+        # Invalid MAC
+        cfg = client.get("/api/config/hub").json()
+        cfg["worker_mac_address"] = "00:00:00:00:00:00"
+        cfg["worker_url"] = "http://192.168.1.249:47822"
+        client.put("/api/config/hub", json=cfg)
+        r_bad_mac = client.post("/api/worker/wake")
+        assert r_bad_mac.json()["ok"] is False
+        assert "Invalid" in r_bad_mac.json()["message"]
+
+        # Valid MAC -> sends WoL and wakes up cleanly
+        cfg["worker_mac_address"] = "A0:36:BC:AC:A8:3F"
+        client.put("/api/config/hub", json=cfg)
+        r_ok = client.post("/api/worker/wake")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["ok"] is True
+        assert r_ok.json()["sent_wol"] is True
+        assert r_ok.json()["gpu_status"] == "ready"
+        assert wol_calls == [
+            ("A0:36:BC:AC:A8:3F", cfg["worker_broadcast_ip"], "http://192.168.1.249:47822")
+        ]
+
+    # HttpWorkerClient recycles pooled AsyncClient after 2 consecutive probe failures
+    store = store_mod.EphemeralSessionStore(data_dir=tmp_path / "pool_reset")
+    http_worker = ing_mod.HttpWorkerClient(store)
+    created_clients: list[Any] = []
+
+    class FakeAsyncClient:
+        def __init__(self) -> None:
+            self.is_closed = False
+            created_clients.append(self)
+
+        async def get(self, *_args: Any, **_kw: Any) -> Any:
+            import httpx
+
+            raise httpx.ConnectError("simulated wifi drop")
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+
+    monkeypatch.setattr(http_worker, "_get_client", lambda: created_clients[-1])
+    created_clients.append(FakeAsyncClient())
+    http_worker._client = created_clients[0]
+
+    assert asyncio.run(http_worker.check_health()) is False
+    assert created_clients[0].is_closed is False
+    assert asyncio.run(http_worker.check_health()) is False
+    assert created_clients[0].is_closed is True
