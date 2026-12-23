@@ -40,12 +40,20 @@ class MockVisionClient:
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[str, int]] = []
+        self.call_models: list[str | None] = []
 
     async def is_healthy(self) -> bool:
         return True
 
-    async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]:
+    async def generate_json(
+        self,
+        prompt: str,
+        images_png: list[bytes],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
         self.calls.append((prompt[:40], len(images_png)))
+        self.call_models.append(model)
         if not self._responses:
             return {}
         return self._responses.pop(0)
@@ -164,8 +172,9 @@ def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
                 "requires_parts_labeling": True,
                 "parts_labeling": {"left_front_fender": "1HGCM82633A004352", "hood": "DOT-R-1"},
                 "comments": "Passed inspection.",
+                "vehicle_passed": True,
             },
-            # Pass 2 red-boosted control number re-read receives 2 images (enhanced + raw RGB)
+            # Pass 2 red-boosted control number re-read sends single enhanced image (ollama#17321)
             {"value": "540888"},
         ]
     )
@@ -181,7 +190,9 @@ def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert "control_number" in body["pass2_rereads"]
-    assert mock.calls[1][1] == 2  # Both red-boosted and raw RGB crop sent to VLM
+    assert mock.calls[1][1] == 1  # Single-image call fixes ollama#17321 frame-merge bug
+    assert mock.call_models[0] == "qwen3.5:9b"
+    assert mock.call_models[1] == "qwen3.5:9b"
     fields = body["fields"]
     assert fields["control_number"] == "540888"
     assert fields["has_public_vin_plate"] is False
@@ -194,6 +205,7 @@ def test_tr13b_red_control_pass2_and_inverted_public_vin_checkbox() -> None:
     assert fields["records_inspection_date"] == "2026-12-10"
     assert fields["inspection_address"]["state"] == "MI"
     assert fields["requires_parts_labeling"] is True
+    assert fields["vehicle_passed"] is True
 
 
 def test_vehicle_title_prefers_issuing_header_nj_over_conflicting_fl() -> None:
@@ -248,6 +260,11 @@ def test_worker_defaults_qwen3vl_4b_instruct_and_handles_nondict_parts_and_jpeg(
             {
                 "control_number": "540888",
                 "public_vin": "1HGCM82633A004352",
+                "dln_raw": "M123456789012",
+                "records_inspection_date": "12/10/26",
+                "physical_inspection_date": "12/10/26",
+                "lein_ncic_check_date": "12/10/26",
+                "vehicle_passed": True,
                 "requires_parts_labeling": False,
                 "parts_labeling": "",
             }
@@ -287,6 +304,10 @@ def test_adversarial_vlm_coercion_and_json_parser() -> None:
             {
                 "control_number": "540888",
                 "public_vin": "1HGCM82633A004352",
+                "dln_raw": "M123456789012",
+                "records_inspection_date": "12/10/26",
+                "physical_inspection_date": "12/10/26",
+                "lein_ncic_check_date": "12/10/26",
                 "public_vin_plate_missing_checked": "false",
                 "requires_parts_labeling": "yes",
                 "parts_labeling": {"part_hood": "MI-991", "Left Front Fender": None},
@@ -422,3 +443,193 @@ def test_receipt_extractor_captures_vehicle_vin_and_donor_vins() -> None:
     assert fields["vehicle_vin"] == "1HGCM82633A004352"
     assert fields["donor_vins"] == ["1FAFP40481F192837"]
     assert fields["parts"][0]["seller"] == "Lansing Collision"
+
+
+def test_class_r1_routing_config_and_ollama_client_hardening(monkeypatch: Any) -> None:
+    """Verify OLLAMA_TR13B_MODEL routing, think=False, num_predict=2048 & ollama#17321 (#91)."""
+    import asyncio
+    import json
+
+    import httpx
+    import pytest
+
+    cfg_mod, main_mod = _load_worker_modules()
+    ollama_mod = importlib.import_module("inference_worker_pkg.ollama_client")
+
+    # 1. Config env parsing (default, explicit, and "same" fallback)
+    monkeypatch.delenv("OLLAMA_TR13B_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_NUM_PREDICT", raising=False)
+    c_def = cfg_mod.WorkerSettings.from_env()
+    assert c_def.ollama_vision_model == "qwen3-vl:4b-instruct"
+    assert c_def.ollama_tr13b_model == "qwen3.5:9b"
+    assert c_def.ollama_num_predict == 2048
+
+    monkeypatch.setenv("OLLAMA_VISION_MODEL", "custom-fast:4b")
+    monkeypatch.setenv("OLLAMA_TR13B_MODEL", "same")
+    monkeypatch.setenv("OLLAMA_NUM_PREDICT", "3072")
+    c_same = cfg_mod.WorkerSettings.from_env()
+    assert c_same.ollama_tr13b_model == "custom-fast:4b"
+    assert c_same.ollama_num_predict == 3072
+
+    # 2. Ollama payload enforces think=False, num_predict=2048, and per-call model override
+    captured: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(200, json={"message": {"content": '{"ok": true}'}})
+
+    settings = cfg_mod.WorkerSettings(
+        auth_token="t",
+        ollama_vision_model="qwen3-vl:4b-instruct",
+        ollama_tr13b_model="qwen3.5:9b",
+    )
+    client_obj = ollama_mod.OllamaVisionClient(settings)
+    client_obj._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def _call() -> None:
+        try:
+            await client_obj.generate_json("fast", [_sample_png_bytes()])
+            await client_obj.generate_json("13b", [_sample_png_bytes()], model="qwen3.5:9b")
+            with pytest.raises(ValueError, match="ollama#17321"):
+                await client_obj.generate_json(
+                    "bad-multi", [_sample_png_bytes(), _sample_png_bytes()]
+                )
+        finally:
+            await client_obj.aclose()
+
+    asyncio.run(_call())
+    assert len(captured) == 2
+    assert captured[0]["model"] == "qwen3-vl:4b-instruct"
+    assert captured[0]["think"] is False
+    assert captured[0]["options"]["num_predict"] == 2048
+    assert captured[1]["model"] == "qwen3.5:9b"
+    assert captured[1]["think"] is False
+    assert captured[1]["options"]["num_predict"] == 2048
+
+    # 3. /health exposes tr13b_model and non-13B routes stay on default model (None override)
+    mock = MockVisionClient([{"seller": "Ace", "parts": []}])
+    app = main_mod.create_worker_app(
+        settings=cfg_mod.WorkerSettings(auth_token="tok", page_log_enabled=False),
+        vision_client=mock,
+    )
+    client = TestClient(app)
+    h = client.get("/health").json()
+    assert h["model"] == "qwen3-vl:4b-instruct"
+    assert h["tr13b_model"] == "qwen3.5:9b"
+
+    r_rec = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer tok"},
+        files={"file": ("r.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "Receipt"},
+    )
+    assert r_rec.status_code == 200
+    assert mock.call_models == [None]
+
+
+def test_tr13b_pass2_expansion_sequential_ctrl_and_unconditional_parts() -> None:
+    """Verify #92 location split/unconditional parts & #93 expanded single-image Pass-2."""
+    cfg_mod, main_mod = _load_worker_modules()
+    settings = cfg_mod.WorkerSettings(auth_token="tok", page_log_enabled=False)
+
+    mock = MockVisionClient(
+        [
+            # Pass 1: bad ctrl, empty public_vin (plate not missing), empty dates, bad DLN,
+            # null vehicle_passed, concatenated address, requires_parts_labeling=False BUT
+            # handwritten parts_labeling line present (Blind Holdout bug fix!)
+            {
+                "control_number": "ABC",
+                "public_vin": "",
+                "public_vin_plate_missing_checked": False,
+                "dln_raw": "?",
+                "records_inspection_date": "",
+                "physical_inspection_date": "",
+                "lein_ncic_check_date": "",
+                "vehicle_passed": None,
+                "inspection_street": "1234 FORD RD DEARBORN MI 48126",
+                "inspection_city_zip": "",
+                "requires_parts_labeling": False,
+                "parts_labeling": {"hood": "DOT-R-999"},
+            },
+            # Control # enhanced returns non-digits -> triggers sequential fallback to raw crop!
+            {"value": "??"},
+            {"value": "541234"},
+            # Empty public_vin Pass-2
+            {"value": "1HGCM82633A004352"},
+            # Empty dates Pass-2 (records, physical, lein)
+            {"value": "12/15/26"},
+            {"value": "12/16/26"},
+            {"value": "12/15/26"},
+            # Invalid DLN Pass-2
+            {"value": "M 123 456 789 012"},
+            # Null vehicle_passed Pass-2
+            {"vehicle_passed": True},
+        ]
+    )
+    app = main_mod.create_worker_app(settings=settings, vision_client=mock)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer tok"},
+        files={"file": ("b.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13B"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body["pass2_rereads"]) == {
+        "control_number",
+        "public_vin",
+        "records_inspection_date",
+        "physical_inspection_date",
+        "lein_ncic_check_date",
+        "dln_number",
+        "vehicle_passed",
+    }
+    # Every single call used qwen3.5:9b and sent strictly 1 image (ollama#17321 safe!)
+    assert all(m == "qwen3.5:9b" for m in mock.call_models)
+    assert all(img_cnt == 1 for _, img_cnt in mock.calls)
+
+    f = body["fields"]
+    assert f["control_number"] == "541234"
+    assert f["public_vin"] == "1HGCM82633A004352"
+    assert f["records_inspection_date"] == "2026-12-15"
+    assert f["physical_inspection_date"] == "2026-12-16"
+    assert f["lein_ncic_check_date"] == "2026-12-15"
+    assert f["dln_number"] == "M123456789012"
+    assert f["vehicle_passed"] is True
+    assert f["inspection_address"]["street"] == "1234 FORD RD"
+    assert f["inspection_address"]["city"] == "DEARBORN"
+    assert f["inspection_address"]["zip_code"] == "48126"
+    assert f["requires_parts_labeling"] is False
+    assert f["parts_labeling_items"] == [
+        {"key": "hood", "label": "Hood", "observed_number": "DOT-R-999"}
+    ]
+
+    # Missing-plate & UTL sentinel must NOT trigger public_vin Pass-2
+    mock_utl = MockVisionClient(
+        [
+            {
+                "control_number": "540888",
+                "public_vin": "UTL",
+                "public_vin_plate_missing_checked": True,
+                "dln_raw": "M123456789012",
+                "records_inspection_date": "12/10/26",
+                "physical_inspection_date": "12/10/26",
+                "lein_ncic_check_date": "12/10/26",
+                "vehicle_passed": False,
+            }
+        ]
+    )
+    app_utl = main_mod.create_worker_app(settings=settings, vision_client=mock_utl)
+    r_utl = TestClient(app_utl).post(
+        "/v1/extract-page",
+        headers={"Authorization": "Bearer tok"},
+        files={"file": ("utl.png", _sample_png_bytes(), "image/png")},
+        data={"kind_hint": "TR-13B"},
+    )
+    assert r_utl.status_code == 200
+    assert r_utl.json()["pass2_rereads"] == []
+    assert len(mock_utl.calls) == 1
+    assert r_utl.json()["fields"]["public_vin"] == "UTL"

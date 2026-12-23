@@ -110,7 +110,7 @@ def create_worker_app(
     """Create the stateless FastAPI application (supports injected mock client for tests)."""
     cfg = settings or WorkerSettings.from_env()
     ollama = vision_client or OllamaVisionClient(cfg)
-    extractor = PageExtractor(ollama)
+    extractor = PageExtractor(ollama, tr13b_model=cfg.ollama_tr13b_model)
     logger = page_logger or PageActivityLogger(
         cfg.page_log_dir,
         enabled=cfg.page_log_enabled,
@@ -142,6 +142,7 @@ def create_worker_app(
             "startup",
             version=APP_VERSION,
             model=cfg.ollama_vision_model,
+            tr13b_model=cfg.ollama_tr13b_model,
             keep_alive=cfg.ollama_keep_alive,
             retention_days=cfg.page_log_retention_days,
         )
@@ -214,6 +215,7 @@ def create_worker_app(
             "status": "ok" if ollama_ok else "degraded",
             "version": APP_VERSION,
             "model": cfg.ollama_vision_model,
+            "tr13b_model": cfg.ollama_tr13b_model,
             "keep_alive": cfg.ollama_keep_alive,
             "ollama_reachable": ollama_ok,
             "page_logging_enabled": cfg.page_log_enabled,
@@ -400,13 +402,22 @@ def create_worker_app(
             cls_info = result.get("classification") if isinstance(result, dict) else None
             conf = cls_info.get("confidence") if isinstance(cls_info, dict) else None
             p2 = result.get("pass2_rereads") if isinstance(result, dict) else None
+            routed_model = (
+                tel.models_used[-1]
+                if tel.models_used
+                else (
+                    cfg.ollama_tr13b_model
+                    if result.get("kind") == "TR-13B"
+                    else cfg.ollama_vision_model
+                )
+            )
             logger.log_page(
                 endpoint="/v1/extract-page",
                 status=page_status,
                 http_status=http_code,
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 image_bytes=img_len,
-                model=cfg.ollama_vision_model,
+                model=routed_model,
                 job_id=x_job_id,
                 kind=str(result.get("kind", "")),
                 kind_hint=kind_hint,

@@ -429,6 +429,72 @@ def boost_red_ink(image: Image.Image) -> Image.Image:
     return Image.fromarray(stacked, mode="RGB")
 
 
+def deskew_image(
+    image: Image.Image,
+    max_angle: float = 2.5,
+    step: float = 0.25,
+    min_correction_deg: float = 0.2,
+) -> Image.Image:
+    """Straighten slightly skewed scans in RAM using horizontal ink projection-profile variance."""
+    import numpy as np
+
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    small = rgb.convert("L")
+    w, h = small.size
+    scale = min(1.0, 900.0 / max(1, max(w, h)))
+    if scale < 1.0:
+        small = small.resize(
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            Image.Resampling.BOX,
+        )
+    arr = np.asarray(small, dtype=np.uint8)
+    ink = (arr < 180).astype(np.float32)
+    if float(ink.sum()) < 20.0:
+        return rgb
+
+    steps = int(round(max_angle / max(0.05, step)))
+    best_angle = 0.0
+    best_score = -1.0
+    ink_u8 = (ink * 255).astype(np.uint8)
+    for idx in range(-steps, steps + 1):
+        angle = idx * step
+        if angle == 0.0:
+            rot = ink
+        else:
+            rot_im = Image.fromarray(ink_u8, mode="L").rotate(
+                angle, resample=Image.Resampling.BILINEAR, fillcolor=0
+            )
+            rot = np.asarray(rot_im, dtype=np.float32) / 255.0
+        row_proj = rot.sum(axis=1)
+        score = float(np.var(row_proj))
+        if score > best_score:
+            best_score = score
+            best_angle = angle
+
+    if abs(best_angle) < min_correction_deg:
+        return rgb
+    return rgb.rotate(best_angle, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+
+
+def encode_jpeg_bytes(
+    image: Image.Image,
+    max_dim: int = 1600,
+    quality: int = 88,
+) -> bytes:
+    """Resize (if larger than max_dim) and JPEG-encode an RGB image strictly in RAM."""
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    if max_dim > 0 and max(rgb.size) > max_dim:
+        scale = max_dim / float(max(rgb.size))
+        new_size = (
+            max(1, int(round(rgb.width * scale))),
+            max(1, int(round(rgb.height * scale))),
+        )
+        rgb = rgb.resize(new_size, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
 def image_to_png_bytes(image: Image.Image) -> bytes:
     """Serialize a PIL image to PNG bytes entirely in RAM."""
     buf = io.BytesIO()

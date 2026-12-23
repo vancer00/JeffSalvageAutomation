@@ -89,13 +89,19 @@ Return ONLY valid JSON:
 }"""
 
 TR13B_PROMPT = """Extract all printed and handwritten fields from this 1-page Michigan TR-13B (Salvage Recertification) form.
-CRITICAL DETAILS:
-1. "control_number" is the RED number printed in the top-right corner (e.g. 540888).
-2. "public_vin_plate_missing_checked": true ONLY if the box next to "(IF PUBLIC VIN PLATE IS MISSING, [ ] CHECK HERE)" is explicitly checked/marked; false if empty/unchecked.
-3. "requires_parts_labeling": true if PARTS LABELING "Yes" is checked, false if "No" is checked or blank.
-4. ONLY populate "parts_labeling" (with keys left_front_fender, right_front_fender, left_front_door, right_front_door, left_rear_door, right_rear_door, trunk_floor_pan, left_rear_quarter, right_rear_quarter, front_bumper, rear_bumper, hood, deck_lid_tailgate, pickup_cargo_box) if "requires_parts_labeling" is true; if false return "parts_labeling": {}.
-5. Copy handwritten dates verbatim (e.g. "MM/DD/YY"); do NOT swap month/day.
-6. "vehicle_passed" must be true, false, or null.
+STRICT TRANSCRIPTION RULES:
+1. Transcribe every handwritten box LITERALLY character-by-character. Do NOT invent missing digits or expand abbreviations. Write "UTL", "N/A", "NONE", or "SAME" verbatim if written. Use "[illegible]" ONLY for completely unreadable words.
+2. "control_number" is the RED printed number in the top-right corner (digits only, e.g. 540888).
+3. "applicant_full_name" is ONLY the handwritten name in the "Name of Person Presenting Vehicle" box (Row 2, middle) — do NOT copy "Owner's Name" from Row 1.
+4. "dln_raw" is in "Driver's License or PID Number of Applicant" (Row 2, right). Michigan DLNs are 1 letter + 12 digits (often spaced like "M 123 456 789 012"). Copy EVERY letter and digit verbatim without dropping characters.
+5. Read "public_vin" FIRST (17 characters, no I/O/Q). Then set "public_vin_plate_missing_checked": true ONLY if the box next to "(IF PUBLIC VIN PLATE IS MISSING, [ ] CHECK HERE)" is explicitly marked; else false.
+6. Read "engine_number", "unibody_secondary_vin", "frame_secondary_vin", "federal_cert_label_vin", and "transmission_number" verbatim from their exact boxes (leave "" if blank).
+7. "requires_parts_labeling": true ONLY if PARTS LABELING "Yes" is marked; false if "No" or blank.
+8. For "parts_labeling", extract ANY of the 14 part keys (left_front_fender, right_front_fender, left_front_door, right_front_door, left_rear_door, right_rear_door, trunk_floor_pan, left_rear_quarter, right_rear_quarter, front_bumper, rear_bumper, hood, deck_lid_tailgate, pickup_cargo_box) that have handwriting written on their line — REGARDLESS of whether "requires_parts_labeling" is checked. Omit blank lines (return {} if all 14 lines are blank).
+9. Copy handwritten dates verbatim ("MM/DD/YY"); do NOT swap month/day.
+10. "vehicle_passed": inspect the "VEHICLE PASSED [ ]  FAILED [ ]" checkboxes carefully — true if PASSED is marked/checked/X'd, false if FAILED is marked/checked/X'd, null ONLY if neither is marked.
+11. "inspection_street": ONLY the street number and street name from "Inspection Location - Address" — NEVER include city, state, or ZIP here.
+12. "inspection_city_zip": ONLY the city, state, and ZIP from the separate box directly below it labeled "Inspection Location - City & ZIP" (do NOT merge it into inspection_street and do NOT add extra commas).
 Return ONLY valid JSON:
 {
   "control_number": "",
@@ -106,9 +112,9 @@ Return ONLY valid JSON:
   "title_number_and_state": "",
   "applicant_full_name": "",
   "dln_raw": "",
+  "public_vin": "",
   "public_vin_plate_missing_checked": false,
   "missing_vin_plate_reason": "",
-  "public_vin": "",
   "engine_number": "",
   "unibody_secondary_vin": "",
   "frame_secondary_vin": "",
@@ -187,3 +193,12 @@ Return ONLY valid JSON: {"value": ""}"""
 PASS2_DATE_PROMPT = """This is a zoomed crop of a single handwritten US date field (Month/Day/Year).
 Transcribe the exact date characters written on the line.
 Return ONLY valid JSON: {"value": ""}"""
+
+PASS2_DLN_PROMPT = """This is a zoomed crop of the "Driver's License or PID Number of Applicant" box on Michigan form TR-13B.
+Michigan driver's license / PID numbers are 1 capital letter followed by 12 digits (13 characters total, often spaced like "M 123 456 789 012").
+Read EVERY handwritten letter and digit carefully left-to-right (watch 0/O, 1/7, 3/8, 4/9, 5/S, 6/0).
+Return ONLY valid JSON: {"value": ""}"""
+
+PASS2_VEHICLE_PASSED_PROMPT = """This is a zoomed crop of the "VEHICLE PASSED / FAILED" checkbox box on Michigan form TR-13B.
+Look closely at the checkboxes next to PASSED and FAILED for any handwritten X, checkmark, slash, or circle.
+Return ONLY valid JSON: {"vehicle_passed": true} or {"vehicle_passed": false} or {"vehicle_passed": null}."""

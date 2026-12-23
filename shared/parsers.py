@@ -274,6 +274,31 @@ _CITY_STATE_ZIP_RE = re.compile(
     r"(\d{5}(?:-\d{4})?)\s*$"
 )
 
+_STREET_SUFFIX_SPLIT_RE = re.compile(
+    r"^(.*?\b(?:RD|ROAD|ST|STREET|AVE|AVENUE|BLVD|BOULEVARD|DR|DRIVE|LN|LANE|"
+    r"CT|COURT|WAY|PKWY|PARKWAY|HWY|HIGHWAY|PL|PLACE|CIR|CIRCLE|TRL|TRAIL|"
+    r"MILE|MI|SQ|TER|TERRACE)\.?)"
+    r"(?:\s*,\s*|\s+)"
+    r"([A-Za-z][A-Za-z .'-]+?(?:,?\s+[A-Za-z]{2})?\s+\d{5}(?:-\d{4})?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def split_concatenated_location(street: str, city_zip: str) -> tuple[str, str]:
+    """Split street + city/state/ZIP if a VLM concatenated both TR-13B boxes into street."""
+    st = (street or "").strip()
+    cz = (city_zip or "").strip()
+    if cz or not st:
+        return st, cz
+    match = _STREET_SUFFIX_SPLIT_RE.match(st)
+    if match:
+        return match.group(1).strip().rstrip(","), match.group(2).strip()
+    if "," in st:
+        head, tail = st.split(",", 1)
+        if re.search(r"\b\d{5}(?:-\d{4})?\b", tail):
+            return head.strip(), tail.strip()
+    return st, cz
+
 
 class OwnerDlnSplit(BaseModel):
     """Result of splitting TR-13A's combined Owner Name + DLN/PID field."""

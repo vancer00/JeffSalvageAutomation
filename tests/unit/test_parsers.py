@@ -212,3 +212,22 @@ def test_wave2a_parser_edge_cases() -> None:
 
     assert normalize_us_state("Michigan.") == "MI"
     assert normalize_us_state("N.J.") == "NJ"
+
+
+def test_split_concatenated_location() -> None:
+    from shared.parsers import split_concatenated_location
+
+    assert split_concatenated_location("1234 FORD RD DEARBORN MI 48126", "") == (
+        "1234 FORD RD",
+        "DEARBORN MI 48126",
+    )
+    assert split_concatenated_location("1234 MAIN ST, DETROIT, MI 48201", "") == (
+        "1234 MAIN ST",
+        "DETROIT, MI 48201",
+    )
+    # Already-split and street-only inputs must remain untouched
+    assert split_concatenated_location("900 S Cedar St", "Lansing 48910") == (
+        "900 S Cedar St",
+        "Lansing 48910",
+    )
+    assert split_concatenated_location("900 S Cedar St", "") == ("900 S Cedar St", "")

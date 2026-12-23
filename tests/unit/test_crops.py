@@ -212,3 +212,27 @@ def test_extract_dynamic_crops_skips_non_finite_coords() -> None:
         },
     )
     assert dyn == {}
+
+
+def test_deskew_image_straightens_tilted_page_and_skips_level_page() -> None:
+    from shared.crops import deskew_image, encode_jpeg_bytes
+
+    level = Image.new("RGB", (900, 1100), (255, 255, 255))
+    draw = ImageDraw.Draw(level)
+    for y in range(120, 980, 70):
+        draw.line([(80, y), (820, y)], fill=(20, 20, 20), width=5)
+
+    # Already-level page stays unchanged (fast no-op)
+    assert deskew_image(level) is level
+
+    # Tilted by -1.5° -> projection variance increases sharply after deskew_image()
+    tilted = level.rotate(-1.5, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    fixed = deskew_image(tilted)
+    before_var = float(np.var((np.asarray(tilted.convert("L")) < 180).sum(axis=1)))
+    after_var = float(np.var((np.asarray(fixed.convert("L")) < 180).sum(axis=1)))
+    assert after_var > before_var * 1.2
+
+    jpeg = encode_jpeg_bytes(fixed, max_dim=600, quality=85)
+    assert jpeg[:3] == b"\xff\xd8\xff"
+    with Image.open(io.BytesIO(jpeg)) as reopened:
+        assert max(reopened.size) == 600

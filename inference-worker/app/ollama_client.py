@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from PIL import Image, UnidentifiedImageError
 
 from .config import WorkerSettings
 
@@ -29,8 +31,15 @@ class OllamaTelemetry:
     prompt_tokens: int = 0
     eval_tokens: int = 0
     json_parse_failed: bool = False
+    models_used: list[str] = field(default_factory=list)
 
-    def record_response(self, data: dict[str, Any], *, parse_failed: bool) -> None:
+    def record_response(
+        self,
+        data: dict[str, Any],
+        *,
+        parse_failed: bool,
+        model: str = "",
+    ) -> None:
         self.calls += 1
         load_ns = int(data.get("load_duration") or 0)
         prompt_ns = int(data.get("prompt_eval_duration") or 0)
@@ -41,6 +50,8 @@ class OllamaTelemetry:
         self.eval_tokens += max(0, int(data.get("eval_count") or 0))
         if parse_failed:
             self.json_parse_failed = True
+        if model and model not in self.models_used:
+            self.models_used.append(model)
 
 
 _active_telemetry: ContextVar[OllamaTelemetry | None] = ContextVar(
@@ -152,18 +163,41 @@ class OllamaVisionClient:
         except (httpx.HTTPError, ValueError):
             return {"reachable": False, "loaded": False, "models": []}
 
-    async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]:
+    async def generate_json(
+        self,
+        prompt: str,
+        images_png: list[bytes],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
         """Send one or more in-memory PNG/JPEG buffers to Ollama /api/chat and parse JSON."""
+        # Guard against ollama#17321 frame-merge bug on identical-dimension multi-image calls.
+        if len(images_png) > 1:
+            dims: list[tuple[int, int]] = []
+            for buf in images_png:
+                try:
+                    with Image.open(io.BytesIO(buf)) as im:
+                        dims.append(im.size)
+                except (UnidentifiedImageError, OSError):
+                    dims.append((-1, -1))
+            if len(set(dims)) < len(dims):
+                raise ValueError(
+                    "Refused to send identical-dimension multi-image request to Ollama "
+                    "(ollama#17321 frame-merge bug). Send separate single-image calls instead."
+                )
+
+        target_model = (model or self._settings.ollama_vision_model).strip()
         b64_images = [base64.b64encode(buf).decode("ascii") for buf in images_png]
         payload: dict[str, Any] = {
-            "model": self._settings.ollama_vision_model,
+            "model": target_model,
             "stream": False,
+            "think": False,
             "format": "json",
             "keep_alive": self._settings.ollama_keep_alive,
             "options": {
                 "temperature": 0.0,
                 "num_ctx": 8192,
-                "num_predict": 1200,
+                "num_predict": self._settings.ollama_num_predict,
             },
             "messages": [
                 {
@@ -186,5 +220,9 @@ class OllamaVisionClient:
         parsed, parse_failed = parse_model_json_with_status(content)
         acc = _active_telemetry.get()
         if acc is not None:
-            acc.record_response(data if isinstance(data, dict) else {}, parse_failed=parse_failed)
+            acc.record_response(
+                data if isinstance(data, dict) else {},
+                parse_failed=parse_failed,
+                model=target_model,
+            )
         return parsed

@@ -72,6 +72,8 @@ class WorkerSettings:
     auth_token: str = ""
     ollama_host: str = "http://127.0.0.1:11434"
     ollama_vision_model: str = "qwen3-vl:4b-instruct"
+    ollama_tr13b_model: str = "qwen3.5:9b"
+    ollama_num_predict: int = 2048
     ollama_keep_alive: str = "10m"
     ollama_timeout_seconds: float = 120.0
     releases_dir: Path = field(default_factory=default_releases_dir)
@@ -87,15 +89,24 @@ class WorkerSettings:
         rel_dir = Path(raw_rel).expanduser() if raw_rel else default_releases_dir()
         raw_log = (os.getenv("WORKER_LOG_DIR") or "").strip()
         log_dir = Path(raw_log).expanduser() if raw_log else default_logs_dir()
+        vision_model = (
+            os.getenv("OLLAMA_VISION_MODEL") or "qwen3-vl:4b-instruct"
+        ).strip() or "qwen3-vl:4b-instruct"
+        raw_tr13b = (os.getenv("OLLAMA_TR13B_MODEL") or "").strip()
+        if not raw_tr13b:
+            tr13b_model = "qwen3.5:9b"
+        elif raw_tr13b.lower() == "same":
+            tr13b_model = vision_model
+        else:
+            tr13b_model = raw_tr13b
         return cls(
             worker_host=(os.getenv("WORKER_HOST") or "0.0.0.0").strip() or "0.0.0.0",
             worker_port=_parse_int(os.getenv("WORKER_PORT"), 47822),
             auth_token=(os.getenv("INFERENCE_AUTH_TOKEN") or "").strip(),
             ollama_host=(os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/"),
-            ollama_vision_model=(
-                (os.getenv("OLLAMA_VISION_MODEL") or "qwen3-vl:4b-instruct").strip()
-                or "qwen3-vl:4b-instruct"
-            ),
+            ollama_vision_model=vision_model,
+            ollama_tr13b_model=tr13b_model,
+            ollama_num_predict=max(256, _parse_int(os.getenv("OLLAMA_NUM_PREDICT"), 2048)),
             ollama_keep_alive=(os.getenv("OLLAMA_KEEP_ALIVE") or "10m").strip() or "10m",
             ollama_timeout_seconds=max(5.0, _parse_float(os.getenv("OLLAMA_TIMEOUT_SECONDS"), 120)),
             releases_dir=rel_dir,

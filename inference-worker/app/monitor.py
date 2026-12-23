@@ -457,11 +457,11 @@ MONITOR_HTML = """<!doctype html>
   <table>
     <thead>
       <tr>
-        <th>Time</th><th>Kind</th><th>Hint</th><th>Job</th><th>Total</th>
+        <th>Time</th><th>Kind</th><th>Model</th><th>Hint</th><th>Job</th><th>Total</th>
         <th>Ollama (Load / Eval)</th><th>Pass-2 &amp; Flags</th><th>Status</th>
       </tr>
     </thead>
-    <tbody id="tbody-pages"><tr><td colspan="8" class="muted">Loading...</td></tr></tbody>
+    <tbody id="tbody-pages"><tr><td colspan="9" class="muted">Loading...</td></tr></tbody>
   </table>
 </div>
 
@@ -529,7 +529,13 @@ async function refreshStatus() {
     }
     const st = await r.json();
     currentLogDir = st.log_dir || "";
-    document.getElementById("meta-model").textContent = `${st.model} (keep_alive ${st.keep_alive})`;
+    const fastM = st.model || "--";
+    const tr13bM = st.tr13b_model || fastM;
+    const modelLabel = tr13bM && tr13bM !== fastM
+      ? `Fast: ${fastM} | TR-13B: ${tr13bM}`
+      : fastM;
+    document.getElementById("meta-model").textContent =
+      `${modelLabel} (keep_alive ${st.keep_alive})`;
     document.getElementById("meta-uptime").textContent = fmtUptime(st.uptime_seconds || 0);
     document.getElementById("meta-logdir").textContent = currentLogDir || "(disabled)";
 
@@ -547,8 +553,12 @@ async function refreshStatus() {
       pVram.textContent = "VRAM: Unknown";
       pVram.className = "pill err";
     } else if (v.loaded && v.models && v.models.length) {
-      const m = v.models[0];
-      pVram.textContent = `VRAM Loaded (${m.size_vram_mb} MB)`;
+      const totalMb = v.models.reduce((sum, m) => sum + (Number(m.size_vram_mb) || 0), 0);
+      const summary = v.models.length > 1
+        ? `VRAM Loaded (${v.models.length} models, ${totalMb.toFixed(0)} MB)`
+        : `VRAM Loaded (${v.models[0].size_vram_mb} MB)`;
+      pVram.textContent = summary;
+      pVram.title = v.models.map(m => `${m.name}: ${m.size_vram_mb} MB`).join(" | ");
       pVram.className = "pill warn";
     } else {
       pVram.textContent = "VRAM Idle (Unloaded)";
@@ -618,7 +628,7 @@ async function refreshPagesAndEvents() {
     if (seq !== pagesSeq) return;
     const tb = document.getElementById("tbody-pages");
     if (!data.pages || !data.pages.length) {
-      tb.innerHTML = '<tr><td colspan="8" class="muted">No matching pages for this date.</td></tr>';
+      tb.innerHTML = '<tr><td colspan="9" class="muted">No matching pages for this date.</td></tr>';
     } else {
       tb.innerHTML = data.pages.map(p => {
         const flags = [];
@@ -639,6 +649,7 @@ async function refreshPagesAndEvents() {
         return `<tr>
           <td class="mono">${esc(t)}</td>
           <td><strong>${esc(p.kind || "--")}</strong></td>
+          <td class="mono muted">${esc(p.model || "--")}</td>
           <td class="muted">${esc(p.kind_hint || "VLM")}</td>
           <td class="mono muted">${esc(p.job_id || "--")}</td>
           <td class="mono">${fmtMs(p.duration_ms || 0)}</td>
@@ -735,6 +746,7 @@ def build_monitor_router(
             "version": APP_VERSION,
             "uptime_seconds": round(max(0.0, time.monotonic() - started_monotonic), 1),
             "model": settings.ollama_vision_model,
+            "tr13b_model": settings.ollama_tr13b_model,
             "keep_alive": settings.ollama_keep_alive,
             "page_logging_enabled": settings.page_log_enabled,
             "log_dir": str(settings.page_log_dir),

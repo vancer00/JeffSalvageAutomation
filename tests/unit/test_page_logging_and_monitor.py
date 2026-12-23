@@ -264,7 +264,13 @@ def test_monitor_loopback_guard_and_api_endpoints(tmp_path: Path) -> None:
                 }
             return {"reachable": True, "loaded": False, "models": []}
 
-        async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]:
+        async def generate_json(
+            self,
+            prompt: str,
+            images_png: list[bytes],
+            *,
+            model: str | None = None,
+        ) -> dict[str, Any]:
             acc = ollama_mod._active_telemetry.get()
             if acc is not None:
                 acc.record_response(
@@ -276,6 +282,7 @@ def test_monitor_loopback_guard_and_api_endpoints(tmp_path: Path) -> None:
                         "eval_count": 40,
                     },
                     parse_failed=False,
+                    model=model or "qwen3-vl:4b-instruct",
                 )
             return {"seller": "Ace Parts", "parts": [], "donor_vins": []}
 
@@ -393,7 +400,13 @@ def test_monitor_csv_fallback_cold_load_threshold_and_corrupt_image_400(tmp_path
         async def get_vram_status(self) -> dict[str, Any]:
             return {"reachable": True, "loaded": False, "models": []}
 
-        async def generate_json(self, _prompt: str, _images: list[bytes]) -> dict[str, Any]:
+        async def generate_json(
+            self,
+            _prompt: str,
+            _images: list[bytes],
+            *,
+            model: str | None = None,
+        ) -> dict[str, Any]:
             return {"kind": "TR-13B", "fields": {}}
 
     app = main_mod.create_worker_app(

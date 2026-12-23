@@ -45,6 +45,8 @@ _ALLOWED_PASS2_FIELDS: frozenset[str] = frozenset(
         "control_number",
         "public_vin",
         "federal_cert_label_vin",
+        "dln_number",
+        "vehicle_passed",
         "records_inspection_date",
         "physical_inspection_date",
         "lein_ncic_check_date",
@@ -291,6 +293,7 @@ class PageActivityLogger:
         *,
         version: str = "",
         model: str = "",
+        tr13b_model: str = "",
         keep_alive: str = "",
         retention_days: int | None = None,
         ollama_reachable: bool | None = None,
@@ -312,6 +315,8 @@ class PageActivityLogger:
             record["version"] = str(version)[:32]
         if model:
             record["model"] = str(model)[:80]
+        if tr13b_model:
+            record["tr13b_model"] = str(tr13b_model)[:80]
         if keep_alive:
             record["keep_alive"] = str(keep_alive)[:32]
         if retention_days is not None:

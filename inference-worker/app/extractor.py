@@ -11,6 +11,8 @@ from PIL import Image
 
 from shared.crops import (
     crop_normalized_region,
+    deskew_image,
+    encode_jpeg_bytes,
     extract_template_crops,
     image_to_png_bytes,
 )
@@ -22,6 +24,7 @@ from shared.parsers import (
     normalize_us_state,
     parse_address,
     parse_dln_box,
+    split_concatenated_location,
     split_owner_and_dln,
     split_person_name,
 )
@@ -38,7 +41,13 @@ _VALID_KINDS: frozenset[str] = frozenset(
 class VisionClientProtocol(Protocol):
     """Protocol for OllamaVisionClient (enables 100% offline mocked tests)."""
 
-    async def generate_json(self, prompt: str, images_png: list[bytes]) -> dict[str, Any]: ...
+    async def generate_json(
+        self,
+        prompt: str,
+        images_png: list[bytes],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 _TRUE_STRINGS: frozenset[str] = frozenset(
@@ -139,8 +148,25 @@ def _crop_from_template(
 class PageExtractor:
     """Stateless two-pass extractor processing page images strictly in RAM."""
 
-    def __init__(self, vision_client: VisionClientProtocol) -> None:
+    def __init__(
+        self,
+        vision_client: VisionClientProtocol,
+        *,
+        tr13b_model: str | None = None,
+    ) -> None:
         self._vision = vision_client
+        self._tr13b_model = (tr13b_model or "").strip() or None
+
+    async def _generate(
+        self,
+        prompt: str,
+        images_png: list[bytes],
+        *,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if model is None:
+            return await self._vision.generate_json(prompt, images_png)
+        return await self._vision.generate_json(prompt, images_png, model=model)
 
     async def classify_page(self, image_bytes: bytes) -> dict[str, Any]:
         """Classify a single rendered PDF page buffer without writing anything to disk."""
@@ -198,8 +224,13 @@ class PageExtractor:
             raw = await self._vision.generate_json(prompts.TR13A_P3_PROMPT, [image_bytes])
             fields = await self._postprocess_tr13a_p3(_get_image(), raw, pass2_fields)
         elif kind == "TR-13B":
-            raw = await self._vision.generate_json(prompts.TR13B_PROMPT, [image_bytes])
-            fields = await self._postprocess_tr13b(_get_image(), raw, pass2_fields)
+            deskewed = deskew_image(_get_image())
+            cached_image = deskewed
+            tr13b_bytes = encode_jpeg_bytes(deskewed, max_dim=1600, quality=88)
+            raw = await self._generate(
+                prompts.TR13B_PROMPT, [tr13b_bytes], model=self._tr13b_model
+            )
+            fields = await self._postprocess_tr13b(deskewed, raw, pass2_fields)
         elif kind == "Receipt":
             raw = await self._vision.generate_json(prompts.RECEIPT_PROMPT, [image_bytes])
             fields = self._postprocess_receipt(raw)
@@ -225,24 +256,32 @@ class PageExtractor:
         current_vin: str,
         expected_year: str = "",
         expected_make: str = "",
+        *,
+        model: str | None = None,
+        reread_if_empty: bool = False,
     ) -> tuple[str, bool]:
-        """Re-read a zoomed VIN crop if ISO 3779 check-digit fails on Pass 1."""
-        check1 = validate_vin(current_vin, expected_year=expected_year, expected_make=expected_make)
-        if check1.check_digit_valid is True or not current_vin:
-            return check1.normalized or current_vin, False
+        """Re-read a zoomed VIN crop if ISO 3779 check-digit fails (or empty when enabled)."""
+        cleaned = (current_vin or "").strip()
+        if cleaned.upper() in {"UTL", "N/A", "NA", "NONE"}:
+            return cleaned.upper(), False
+        check1 = validate_vin(cleaned, expected_year=expected_year, expected_make=expected_make)
+        if check1.check_digit_valid is True or (not cleaned and not reread_if_empty):
+            return check1.normalized or cleaned, False
 
         crop_bytes, _ = _crop_from_template(image, template_name, page_index, field_name)
-        reread = await self._vision.generate_json(prompts.PASS2_VIN_PROMPT, [crop_bytes])
+        reread = await self._generate(prompts.PASS2_VIN_PROMPT, [crop_bytes], model=model)
         candidate = str(reread.get("value", "") or "").strip()
         if candidate:
+            if candidate.upper() in {"UTL", "N/A", "NA", "NONE"} and not cleaned:
+                return candidate.upper(), True
             check2 = validate_vin(
                 candidate, expected_year=expected_year, expected_make=expected_make
             )
             if check2.check_digit_valid is True or (
                 check2.length == 17 and check1.length != 17
-            ):
-                return check2.normalized, True
-        return check1.normalized, True
+            ) or not cleaned:
+                return check2.normalized or candidate, True
+        return check1.normalized or cleaned, True
 
     async def _reread_date_crop(
         self,
@@ -251,22 +290,29 @@ class PageExtractor:
         page_index: int,
         field_name: str,
         raw_date: str,
+        *,
+        model: str | None = None,
+        reread_if_empty: bool = False,
     ) -> tuple[str, bool]:
-        """Re-read a zoomed date crop if Pass 1 failed US date parsing."""
-        if not raw_date:
+        """Re-read a zoomed date crop if Pass 1 failed US date parsing (or empty when enabled)."""
+        cleaned = (raw_date or "").strip()
+        if not cleaned and not reread_if_empty:
             return "", False
-        parsed1 = parse_us_date(raw_date)
-        if parsed1.valid:
-            return parsed1.iso_date, False
+        if cleaned:
+            parsed1 = parse_us_date(cleaned)
+            if parsed1.valid:
+                return parsed1.iso_date, False
 
         crop_bytes, _ = _crop_from_template(image, template_name, page_index, field_name)
-        reread = await self._vision.generate_json(prompts.PASS2_DATE_PROMPT, [crop_bytes])
+        reread = await self._generate(prompts.PASS2_DATE_PROMPT, [crop_bytes], model=model)
         candidate = str(reread.get("value", "") or "").strip()
         if candidate:
             parsed2 = parse_us_date(candidate)
             if parsed2.valid:
                 return parsed2.iso_date, True
-        return raw_date, True
+            if not cleaned:
+                return candidate, True
+        return cleaned, True
 
     def _postprocess_tr13a_p2(self, raw: dict[str, Any]) -> dict[str, Any]:
         raw_parts = raw.get("major_parts")
@@ -442,25 +488,41 @@ class PageExtractor:
         raw: dict[str, Any],
         pass2_fields: list[str],
     ) -> dict[str, Any]:
-        # Pass-2 red-ink enhanced Control Number verification if empty or non-numeric
+        t13b_model = self._tr13b_model
+
+        # Inverted Public VIN plate checkbox (coerce string booleans safely!)
+        missing_checked = _parse_bool(raw.get("public_vin_plate_missing_checked"), default=False)
+
+        # Pass-2 red-ink enhanced Control Number verification (sequential single-image calls
+        # to avoid ollama#17321 identical-dimension multi-image frame-merge bug).
         ctrl = re.sub(r"\s+", "", _as_str(raw.get("control_number")))
         if not ctrl or not re.fullmatch(r"\d{4,10}", ctrl):
             raw_crop, enhanced_crop = _crop_from_template(image, "tr13b_0417", 0, "control_number")
-            ctrl_images = [enhanced_crop, raw_crop] if enhanced_crop else [raw_crop]
-            reread = await self._vision.generate_json(
-                prompts.PASS2_CONTROL_NUMBER_PROMPT, ctrl_images
-            )
-            cand_raw = _as_str(reread.get("value")) if isinstance(reread, dict) else ""
-            cand_digits = re.sub(r"\D", "", cand_raw)
-            if re.fullmatch(r"\d{4,10}", cand_digits):
-                ctrl = cand_digits
-            elif cand_digits and not re.search(r"\d", ctrl):
-                ctrl = cand_digits
+            candidates = [b for b in (enhanced_crop, raw_crop) if b]
+            for crop_bytes in candidates:
+                reread = await self._generate(
+                    prompts.PASS2_CONTROL_NUMBER_PROMPT,
+                    [crop_bytes],
+                    model=t13b_model,
+                )
+                cand_raw = _as_str(reread.get("value")) if isinstance(reread, dict) else ""
+                cand_digits = re.sub(r"\D", "", cand_raw)
+                if re.fullmatch(r"\d{4,10}", cand_digits):
+                    ctrl = cand_digits
+                    break
+                if cand_digits and not re.search(r"\d", ctrl):
+                    ctrl = cand_digits
             pass2_fields.append("control_number")
 
-        # VIN Pass-2 checks
+        # VIN Pass-2 checks (empty public_vin triggers Pass-2 only when plate is not missing)
         pub_vin, p2_pub = await self._reread_vin_crop(
-            image, "tr13b_0417", 0, "public_vin", str(raw.get("public_vin", "") or "")
+            image,
+            "tr13b_0417",
+            0,
+            "public_vin",
+            _as_str(raw.get("public_vin")),
+            model=t13b_model,
+            reread_if_empty=not missing_checked,
         )
         if p2_pub:
             pass2_fields.append("public_vin")
@@ -470,18 +532,21 @@ class PageExtractor:
             "tr13b_0417",
             0,
             "federal_cert_label_vin",
-            str(raw.get("federal_cert_label_vin", "") or ""),
+            _as_str(raw.get("federal_cert_label_vin")),
+            model=t13b_model,
         )
         if p2_fed:
             pass2_fields.append("federal_cert_label_vin")
 
-        # Dates with Pass-2 fallback
+        # Dates with Pass-2 fallback (including empty dates on TR-13B)
         rec_date, p2_rd = await self._reread_date_crop(
             image,
             "tr13b_0417",
             0,
             "records_inspection_date",
-            str(raw.get("records_inspection_date", "") or ""),
+            _as_str(raw.get("records_inspection_date")),
+            model=t13b_model,
+            reread_if_empty=True,
         )
         if p2_rd:
             pass2_fields.append("records_inspection_date")
@@ -491,7 +556,9 @@ class PageExtractor:
             "tr13b_0417",
             0,
             "physical_inspection_date",
-            str(raw.get("physical_inspection_date", "") or ""),
+            _as_str(raw.get("physical_inspection_date")),
+            model=t13b_model,
+            reread_if_empty=True,
         )
         if p2_pd:
             pass2_fields.append("physical_inspection_date")
@@ -501,23 +568,56 @@ class PageExtractor:
             "tr13b_0417",
             0,
             "lein_ncic_check_date",
-            str(raw.get("lein_ncic_check_date", "") or ""),
+            _as_str(raw.get("lein_ncic_check_date")),
+            model=t13b_model,
+            reread_if_empty=True,
         )
         if p2_ld:
             pass2_fields.append("lein_ncic_check_date")
 
-        # Name, DLN, Address
+        # DLN Pass-2 zoomed crop when Pass-1 DLN is missing or fails validation
+        dln_raw_str = _as_str(raw.get("dln_raw"))
+        dln_parsed = parse_dln_box(dln_raw_str, default_state="MI")
+        if not dln_parsed.has_dln:
+            dln_crop, _ = _crop_from_template(image, "tr13b_0417", 0, "dln_number")
+            reread_dln = await self._generate(
+                prompts.PASS2_DLN_PROMPT, [dln_crop], model=t13b_model
+            )
+            cand_dln = _as_str(reread_dln.get("value")) if isinstance(reread_dln, dict) else ""
+            if cand_dln:
+                cand_parsed = parse_dln_box(cand_dln, default_state="MI")
+                if cand_parsed.has_dln or not dln_raw_str:
+                    dln_parsed = cand_parsed
+            pass2_fields.append("dln_number")
+
+        # Vehicle Passed / Failed checkbox Pass-2 zoomed crop when Pass-1 returned None
+        vehicle_passed = _parse_optional_bool(raw.get("vehicle_passed"))
+        if vehicle_passed is None:
+            vp_crop, _ = _crop_from_template(image, "tr13b_0417", 0, "vehicle_passed")
+            reread_vp = await self._generate(
+                prompts.PASS2_VEHICLE_PASSED_PROMPT, [vp_crop], model=t13b_model
+            )
+            cand_vp = (
+                _parse_optional_bool(reread_vp.get("vehicle_passed"))
+                if isinstance(reread_vp, dict)
+                else None
+            )
+            if cand_vp is not None:
+                vehicle_passed = cand_vp
+            pass2_fields.append("vehicle_passed")
+
+        # Name & 0ms deterministic location split (fixes concatenated street+city/ZIP)
         full_name = _as_str(raw.get("applicant_full_name"))
         name_parts = split_person_name(full_name)
-        dln_parsed = parse_dln_box(_as_str(raw.get("dln_raw")), default_state="MI")
+        street_clean, city_zip_clean = split_concatenated_location(
+            _as_str(raw.get("inspection_street")),
+            _as_str(raw.get("inspection_city_zip")),
+        )
         insp_addr = parse_address(
-            street_raw=_as_str(raw.get("inspection_street")),
-            city_zip_combined=_as_str(raw.get("inspection_city_zip")),
+            street_raw=street_clean,
+            city_zip_combined=city_zip_clean,
             default_state="MI",
         )
-
-        # Inverted Public VIN plate checkbox (coerce string booleans safely!)
-        missing_checked = _parse_bool(raw.get("public_vin_plate_missing_checked"), default=False)
 
         raw_parts = raw.get("parts_labeling")
         parts_items = []
@@ -573,7 +673,7 @@ class PageExtractor:
             ),
             "inspection_address": insp_addr.model_dump(),
             "officer_badge_number": _as_str(raw.get("officer_badge_number")),
-            "vehicle_passed": _parse_optional_bool(raw.get("vehicle_passed")),
+            "vehicle_passed": vehicle_passed,
             "svi_number": _as_str(raw.get("svi_number")),
         }
 

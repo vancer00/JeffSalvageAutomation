@@ -38,17 +38,29 @@ $global:LASTEXITCODE = 0
 & $VenvPython -m pip install -q -r (Join-Path $RepoRoot "inference-worker\requirements.txt")
 if ($LASTEXITCODE -ne 0) { throw "Failed to install inference-worker requirements." }
 
-# 2. Verify Ollama & vision model
-Write-Host "[2/5] Checking Ollama & qwen3-vl:4b-instruct..."
+# 2. Verify Ollama & Class R1 co-resident vision models
+Write-Host "[2/5] Checking Ollama, qwen3-vl:4b-instruct (fast), and qwen3.5:9b (TR-13B)..."
 $OllamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
 if (-not (Test-Path $OllamaExe)) {
     $cmd = Get-Command ollama -ErrorAction SilentlyContinue
     if ($cmd) { $OllamaExe = $cmd.Source }
 }
 if (-not $OllamaExe -or -not (Test-Path $OllamaExe)) {
-    Write-Warning "Ollama not found. Install Ollama and run: ollama pull qwen3-vl:4b-instruct"
+    Write-Warning "Ollama not found. Install Ollama and run: ollama pull qwen3-vl:4b-instruct ; ollama pull qwen3.5:9b"
 } else {
     Write-Host "  Found Ollama: $OllamaExe"
+    try {
+        $installed = & $OllamaExe list 2>$null | Out-String
+        foreach ($reqModel in @("qwen3-vl:4b-instruct", "qwen3.5:9b")) {
+            if ($installed -match [regex]::Escape($reqModel)) {
+                Write-Host "  Model ready: $reqModel" -ForegroundColor Green
+            } else {
+                Write-Warning "Model missing: $reqModel  (install with: ollama pull $reqModel)"
+            }
+        }
+    } catch {
+        Write-Warning "Could not query 'ollama list'. Ensure both qwen3-vl:4b-instruct and qwen3.5:9b are pulled."
+    }
 }
 
 # 3. Ensure .env with strong random bearer token (UTF-8 no BOM)
